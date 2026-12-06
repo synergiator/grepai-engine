@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# Resolve the checkout through any symlink: this script is meant to be symlinked
+# onto PATH, and without readlink a link in ~/.local/bin resolves root to
+# ~/.local/bin, so "start" looks for compose.yaml beside the symlink.
+root="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
 container="${GREPAI_CONTAINER:-grepai-engine}"
 case "${1:-}" in
  start) : "${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE to an existing absolute directory}"; [[ "$GREPAI_WORKSPACE" = /* && -d "$GREPAI_WORKSPACE" ]] || { echo 'GREPAI_WORKSPACE must be an existing absolute directory' >&2; exit 2; }; docker compose -f "$root/compose.yaml" up -d ;;
