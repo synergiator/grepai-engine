@@ -40,6 +40,28 @@ embedder:
 
 Then use `grepai index`, `grepai search "your query"`, or `grepai mcp-serve`. Consult the [upstream documentation](https://yoanbernabeu.github.io/grepai/) for command details and agent MCP configuration. Setting the endpoint is essential: the default Ollama endpoint bypasses this gateway. Changing the embedding model requires reindexing.
 
+### Asking questions: `grepai-ctx`, and when to use `rg` instead
+
+`grepai-ctx` refreshes the index and then searches, as one command:
+
+```bash
+grepai-ctx "how are writes refused when intake is paused"
+```
+
+Use it rather than `grepai search` whenever a caller might be an agent or a script. `search` alone answers from the **stored index**, so on a stale index it returns code that exists nowhere in the working tree, formatted with a `file:line` that makes it look authoritative; a caller cannot tell. `grepai-ctx` removes that failure mode by refreshing first (tens of milliseconds when nothing changed, about a second for one edited file) and by **refusing to search if the refresh fails** (exit 3) instead of falling back to the stale index. It is a plain shell command, not an MCP server, so an agent that already has a shell needs no extra process.
+
+This is **semantic** search: it answers "where in this codebase is this idea handled?" and tolerates different wording. It is the wrong tool for exact strings, identifiers, config keys and error messages — use `rg` for those. Neither replaces the other.
+
+Two things the output tells you, both because vector search never returns an empty set: every query returns *k* ranked chunks whether or not anything is relevant. So the wrapper prints the **scores**, and:
+
+- below a threshold (default `0.52`, override with `GREPAI_CTX_THRESHOLD`) it says `NO CONFIDENT MATCH` and still lists the results, because suppressing them would hide the fact that a search ran;
+- when the top two are within `0.02` it says the top hit is **not distinguished** from its neighbours, so you read the top few rather than only the first.
+
+The threshold is measured, not principled, and it is worth understanding its limit. Across queries with no bearing on a repository the best score topped out at `0.4974`, while queries about concepts the repository genuinely implements started at `0.5617`; `0.52` sits in that gap. It does **not** separate a good answer from a merely related one: a query about a domain the repository happens to touch scored `0.5632` on a file that did not answer it. Treat the threshold as "this repository probably does not concern this at all", not as "this result is correct". Scores rank similarity to the question, not correctness — read the code.
+
+`Exit codes are the difference between "searched, nothing relevant" and "could not search": `3` means the refresh failed so no search was attempted (never serve the stale index), and `4` means the project has no index at all, which is not the same as searching and finding nothing.
+
+
 The wrapper lives in this checkout; keep `bin` on your PATH or symlink both scripts with care (the management script expects its original location). Each invocation needs the engine running and the current directory under `GREPAI_WORKSPACE`. `./bin/grepai-engine status`, `logs`, `metrics`, `stop` manage the appliance. `stop` retains the named model volume. The management commands can be called from anywhere via PATH; keep `GREPAI_WORKSPACE` set for start/stop.
 
 ## Configuration
@@ -54,6 +76,6 @@ In GitHub: **Actions → Build and publish image → Run workflow**. The manual 
 
 ## Development
 
-The initial GitHub commit stores shell scripts without executable bits; run the `chmod` command above after cloning. To record the modes in Git on a future commit, use `git update-index --chmod=+x bin/grepai bin/grepai-engine tests/wrapper.sh`.
+The initial GitHub commit stores shell scripts without executable bits; run the `chmod` command above after cloning. To record the modes in Git on a future commit, use `git update-index --chmod=+x bin/grepai bin/grepai-engine bin/grepai-ctx tests/wrapper.sh tests/ctx.sh`.
 
-`cd gateway && go test -race ./...` runs the gateway tests. `docker compose config` validates the Compose configuration when `GREPAI_WORKSPACE` is set. The image build pins grepai 1.2.0 and verifies its release archive SHA-256; update checksums intentionally when upgrading. Ollama is pinned to 0.12.9. CI currently builds Linux amd64 only. Do not treat the scaffold as security-hardened or a tested GPU deployment.
+`tests/wrapper.sh` and `tests/ctx.sh` need no container, no embedding backend and no network: they drive the scripts against a mocked `grepai` and assert ordering, refusal and output contract. `cd gateway && go test -race ./...` runs the gateway tests. `docker compose config` validates the Compose configuration when `GREPAI_WORKSPACE` is set. The image build pins grepai 1.2.0 and verifies its release archive SHA-256; update checksums intentionally when upgrading. Ollama is pinned to 0.12.9. CI currently builds Linux amd64 only. Do not treat the scaffold as security-hardened or a tested GPU deployment.
