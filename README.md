@@ -18,6 +18,7 @@ Linux, Docker Engine and Compose plugin, Bash, an existing absolute repository p
 ```bash
 git clone https://github.com/synergiator/grepai-engine.git
 cd grepai-engine
+chmod +x bin/grepai bin/grepai-engine tests/wrapper.sh  # repository files initially lack executable bits
 export GREPAI_WORKSPACE="$HOME/workspace"  # must exist, same path on host and container
 ./bin/grepai-engine start                # builds image on first start
 ./bin/grepai-engine pull nomic-embed-text
@@ -49,5 +50,7 @@ Set environment variables before starting: `GATEWAY_RPM` (default 60), `GATEWAY_
 In GitHub: **Actions → Build and publish image → Run workflow**. The manual workflow tests the gateway, builds an amd64 image, smoke-tests the grepai binary and the Ollama/gateway startup, and publishes `ghcr.io/synergiator/grepai-engine:sha-<12-char-commit>` with the built-in `GITHUB_TOKEN`. Only runs on the default branch also update `:latest`. No custom registry secret is required if repository/package settings permit writing. On first publication check package visibility under the package settings; GitHub may default new packages to private. To use a published image with this checkout, set `GREPAI_IMAGE=ghcr.io/synergiator/grepai-engine:latest` and run `docker compose -f compose.yaml up -d --no-build` with `GREPAI_WORKSPACE` set. First make the package public if anonymous pulls are desired.
 
 ## Development
+
+The initial GitHub commit stores shell scripts without executable bits; run the `chmod` command above after cloning. To record the modes in Git on a future commit, use `git update-index --chmod=+x bin/grepai bin/grepai-engine tests/wrapper.sh`.
 
 `cd gateway && go test -race ./...` runs the gateway tests. `docker compose config` validates the Compose configuration when `GREPAI_WORKSPACE` is set. The image build pins grepai 1.2.0 and verifies its release archive SHA-256; update checksums intentionally when upgrading. Ollama is pinned to 0.12.9. CI currently builds Linux amd64 only. Do not treat the scaffold as security-hardened or a tested GPU deployment.

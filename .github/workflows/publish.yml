@@ -17,7 +17,9 @@ jobs:
         working-directory: gateway
         run: go test -race ./...
       - name: Test host wrapper
-        run: bash tests/wrapper.sh
+        run: |
+          chmod +x bin/grepai bin/grepai-engine tests/wrapper.sh
+          bash tests/wrapper.sh
       - name: Sign in to GHCR
         uses: docker/login-action@v3
         with:
