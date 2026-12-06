@@ -38,7 +38,7 @@ jobs:
           image="ghcr.io/${REPOSITORY,,}"
           tag="sha-${GITHUB_SHA::12}"
           docker build --label "org.opencontainers.image.source=$SOURCE_URL" -t "$image:$tag" .
-          docker run --rm --entrypoint /usr/local/bin/grepai "$image:$tag" --version
+          docker run --rm --entrypoint /usr/local/bin/grepai "$image:$tag" version
           cid=$(docker run -d "$image:$tag")
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           ready=false
