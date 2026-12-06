@@ -1,0 +1,18 @@
+services:
+  engine:
+    image: ${GREPAI_IMAGE:-grepai-engine:local}
+    build: .
+    container_name: ${GREPAI_CONTAINER:-grepai-engine}
+    environment:
+      GATEWAY_RPM: ${GATEWAY_RPM:-60}
+      GATEWAY_CONCURRENCY: ${GATEWAY_CONCURRENCY:-2}
+      GATEWAY_QUEUE_SIZE: ${GATEWAY_QUEUE_SIZE:-128}
+      GATEWAY_QUEUE_TIMEOUT: ${GATEWAY_QUEUE_TIMEOUT:-30s}
+    volumes:
+      - type: bind
+        source: ${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE to an existing absolute directory}
+        target: ${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE to an existing absolute directory}
+      - ollama-models:/var/lib/ollama
+    restart: unless-stopped
+volumes:
+  ollama-models:

@@ -1,0 +1,55 @@
+name: Build and publish image
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Test gateway
+        working-directory: gateway
+        run: go test -race ./...
+      - name: Test host wrapper
+        run: bash tests/wrapper.sh
+      - name: Sign in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build, smoke-test and publish
+        env:
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BRANCH: ${{ github.ref_name }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${REPOSITORY,,}"
+          tag="sha-${GITHUB_SHA::12}"
+          docker build --label "org.opencontainers.image.source=$SOURCE_URL" -t "$image:$tag" .
+          docker run --rm --entrypoint /usr/local/bin/grepai "$image:$tag" --version
+          cid=$(docker run -d "$image:$tag")
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          ready=false
+          for _ in {1..30}; do
+            if docker exec "$cid" curl -fsS http://127.0.0.1:11435/api/tags >/dev/null; then ready=true; break; fi
+            sleep 2
+          done
+          if [[ "$ready" != true ]]; then docker logs "$cid"; exit 1; fi
+          docker exec "$cid" curl -fsS http://127.0.0.1:11435/metrics >/dev/null
+          docker rm -f "$cid" >/dev/null
+          trap - EXIT
+          docker push "$image:$tag"
+          if [[ "$BRANCH" == "$DEFAULT_BRANCH" && "$GITHUB_REF_TYPE" == branch ]]; then
+            docker tag "$image:$tag" "$image:latest"
+            docker push "$image:latest"
+          fi

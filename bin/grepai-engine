@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+container="${GREPAI_CONTAINER:-grepai-engine}"
+case "${1:-}" in
+ start) : "${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE to an existing absolute directory}"; [[ "$GREPAI_WORKSPACE" = /* && -d "$GREPAI_WORKSPACE" ]] || { echo 'GREPAI_WORKSPACE must be an existing absolute directory' >&2; exit 2; }; docker compose -f "$root/compose.yaml" up -d ;;
+ stop) : "${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE as when starting}"; docker compose -f "$root/compose.yaml" down ;;
+ pull) shift; [[ $# == 1 ]] || { echo 'Usage: grepai-engine pull MODEL' >&2; exit 2; }; exec docker exec "$container" ollama pull "$1" ;;
+ status) exec docker ps --filter "name=^/${container}$" ;;
+ logs) exec docker logs -f "$container" ;;
+ metrics) exec docker exec "$container" curl -fsS http://127.0.0.1:11435/metrics ;;
+ *) echo 'Usage: grepai-engine {start|stop|pull MODEL|status|logs|metrics}' >&2; exit 2 ;;
+esac

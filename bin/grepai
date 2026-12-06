@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Preserve paths so MCP clients can open returned filenames. No TTY: stdio MCP
+# must not be contaminated by terminal control sequences.
+exec docker exec -i --user "$(id -u):$(id -g)" --env HOME=/tmp --workdir "$(pwd -P)" "${GREPAI_CONTAINER:-grepai-engine}" /usr/local/bin/grepai "$@"
