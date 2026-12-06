@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Refresh-then-search, as ONE step, for callers that cannot be trusted to
+# remember two.
+#
+# Why this exists: "grepai search" answers from the index it has stored, not
+# from what is on disk. A stale index returns code that exists nowhere in the
+# working tree, formatted with a file:line that makes it look authoritative.
+# A caller has no way to notice. That is worse than having no index at all,
+# which at least fails cleanly.
+#
+# So this wrapper refreshes first, every time, and refuses to search if the
+# refresh failed. A refresh is cheap (tens of milliseconds when nothing
+# changed, about a second for a single edited file), which is why paying it on
+# every call is the right default rather than a watcher: a watcher would race
+# concurrent edits in the working tree.
+#
+# Deliberately NOT an MCP server. A shell command is directly callable by an
+# agent that already has a shell, so it adds no process to maintain.
+#
+# Scores are printed because vector search NEVER returns an empty result set:
+# a query with no bearing on the repository still comes back with k ranked
+# chunks. "Non-empty output" therefore does not mean "found something", and a
+# caller that only looks at whether results exist will be misled. The threshold
+# below is empirical, not principled - see README for the measurements.
+
+root="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+grepai="$root/grepai"
+threshold="${GREPAI_CTX_THRESHOLD:-0.52}"
+limit=10
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: grepai-ctx [-n LIMIT] QUESTION...
+
+Refreshes the index, then runs a semantic search. One step, so a stale index
+cannot be searched by accident.
+
+Semantic search answers "where in this codebase is this idea handled?" and is
+weak at exact strings, identifiers and error messages - use rg for those.
+
+Exit codes: 0 search ran, 2 usage, 3 index refresh failed (search deliberately
+not run), 4 no index for this project.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|--limit) [[ $# -ge 2 ]] || { usage; exit 2; }; limit="$2"; shift 2 ;;
+    -h|--help) usage; exit 2 ;;
+    --) shift; break ;;
+    -*) echo "grepai-ctx: unknown option $1" >&2; usage; exit 2 ;;
+    *) break ;;
+  esac
+done
+[[ $# -ge 1 ]] || { usage; exit 2; }
+query="$*"
+
+start_ns="$(date +%s%N)"
+if ! index_out="$("$grepai" index 2>&1)"; then
+  # Searching now would serve the very stale index this wrapper exists to
+  # prevent, so fail instead of degrading quietly.
+  echo "grepai-ctx: index refresh failed, refusing to search a possibly stale index" >&2
+  printf '%s\n' "$index_out" | tail -5 >&2
+  exit 3
+fi
+elapsed_ms=$(( ( $(date +%s%N) - start_ns ) / 1000000 ))
+
+if ! results="$("$grepai" search --json -n "$limit" "$query" 2>&1)"; then
+  case "$results" in
+    *"no grepai project found"*)
+      echo "grepai-ctx: this project has no index (run 'grepai init' in the repository root)" >&2
+      exit 4 ;;
+    *) echo "grepai-ctx: search failed" >&2; printf '%s\n' "$results" | tail -5 >&2; exit 1 ;;
+  esac
+fi
+
+printf '%s' "$results" | python3 -c '
+import json, sys
+threshold = float(sys.argv[1])
+elapsed = sys.argv[2]
+query = sys.argv[3]
+raw = sys.stdin.read()
+try:
+    rows = json.loads(raw)
+except Exception:
+    print("grepai-ctx: could not parse search output", file=sys.stderr)
+    print(raw[:400], file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(rows, list):
+    rows = rows.get("results", [])
+
+if not rows:
+    print(f"no results (refreshed in {elapsed} ms)")
+    raise SystemExit(0)
+
+scores = [float(r.get("score", 0.0)) for r in rows]
+top = scores[0]
+second = scores[1] if len(scores) > 1 else None
+margin = top - second if second is not None else None
+
+print(f"query: {query}")
+print(f"index refreshed in {elapsed} ms - {len(rows)} results")
+print()
+
+if top < threshold:
+    print(f"NO CONFIDENT MATCH: best score {top:.4f} is below {threshold:.2f}.")
+    print("Nothing here is likely about this. Results listed anyway because a")
+    print("vector search always returns k of them, relevant or not.")
+else:
+    print(f"matched: best score {top:.4f} (threshold {threshold:.2f})")
+    if margin is not None:
+        print(f"  runner-up {second:.4f}, margin {margin:.4f}"
+              + ("  <- narrow: the top hit is NOT distinguished from its"
+                 "\n     neighbours; read the top few rather than only the first." if margin < 0.02 else ""))
+print()
+
+for i, r in enumerate(rows, 1):
+    path = r.get("file_path", "?")
+    start = r.get("start_line")
+    end = r.get("end_line")
+    loc = path if start is None else f"{path}:{start}-{end}"
+    print(f"{i:>2}. {scores[i-1]:.4f}  {loc}")
+print()
+print("Scores rank similarity to the question, not correctness. Read the code.")
+print("For exact strings, identifiers or error messages use rg, not this.")
+' "$threshold" "$elapsed_ms" "$query"
