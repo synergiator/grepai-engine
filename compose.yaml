@@ -5,9 +5,17 @@ services:
     container_name: ${GREPAI_CONTAINER:-grepai-engine}
     environment:
       GATEWAY_RPM: ${GATEWAY_RPM:-60}
-      GATEWAY_CONCURRENCY: ${GATEWAY_CONCURRENCY:-2}
+      # Concurrency does not raise throughput on CPU: Ollama serialises
+      # embeddings, measured flat at ~0.5 req/s from 1 to 8 parallel requests.
+      # What concurrency does is move waiting INSIDE Ollama, where it is not
+      # subject to the gateway's queue timeout. That is why it matters here.
+      GATEWAY_CONCURRENCY: ${GATEWAY_CONCURRENCY:-4}
       GATEWAY_QUEUE_SIZE: ${GATEWAY_QUEUE_SIZE:-128}
-      GATEWAY_QUEUE_TIMEOUT: ${GATEWAY_QUEUE_TIMEOUT:-30s}
+      # Must exceed the worst-case wait a patient caller can see, or a queue
+      # timeout 503 silently drops the file from the index (measured: 5 of 24
+      # concurrent requests 503 at 30s, peak latency 35s). A dropped file reads
+      # as "no matches" later, which is the worst possible failure.
+      GATEWAY_QUEUE_TIMEOUT: ${GATEWAY_QUEUE_TIMEOUT:-300s}
     volumes:
       - type: bind
         source: ${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE to an existing absolute directory}

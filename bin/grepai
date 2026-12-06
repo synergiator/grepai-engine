@@ -2,4 +2,36 @@
 set -euo pipefail
 # Preserve paths so MCP clients can open returned filenames. No TTY: stdio MCP
 # must not be contaminated by terminal control sequences.
-exec docker exec -i --user "$(id -u):$(id -g)" --env HOME=/tmp --workdir "$(pwd -P)" "${GREPAI_CONTAINER:-grepai-engine}" /usr/local/bin/grepai "$@"
+#
+# The container bind-mounts a fixed workspace root, so a project outside it
+# cannot be reached. Docker's own failure is an opaque
+#   chdir to cwd (...) set in config.json failed
+# which reads like a broken container rather than a scope limit. Refuse here
+# with the actual reason instead.
+#
+# GREPAI_WORKSPACE is only consulted by start and stop, so a caller who has
+# never run them has it unset. Fall back to the bind mount the running
+# container actually has: that is the authority on what is reachable, and it
+# keeps the refusal working without requiring every caller to export anything.
+container="${GREPAI_CONTAINER:-grepai-engine}"
+workspace="${GREPAI_WORKSPACE:-}"
+workdir="$(pwd -P)"
+if [[ -z "$workspace" ]]; then
+  workspace="$(docker inspect --format \
+    '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{break}}{{end}}{{end}}' \
+    "$container" 2>/dev/null || true)"
+fi
+if [[ "$workspace" = /* ]]; then
+  case "$workdir/" in
+    "$workspace"/*) ;;
+    *)
+      echo "grepai: this directory is outside the mounted workspace" >&2
+      echo "  directory: $workdir" >&2
+      echo "  workspace: $workspace (bound into the container as the only host path)" >&2
+      echo "Move the project under the workspace, or set GREPAI_WORKSPACE to a parent of" >&2
+      echo "both and recreate the container with: grepai-engine start" >&2
+      exit 2
+      ;;
+  esac
+fi
+exec docker exec -i --user "$(id -u):$(id -g)" --env HOME=/tmp --workdir "$workdir" "$container" /usr/local/bin/grepai "$@"
