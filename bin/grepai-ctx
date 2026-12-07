@@ -40,7 +40,8 @@ Semantic search answers "where in this codebase is this idea handled?" and is
 weak at exact strings, identifiers and error messages - use rg for those.
 
 Exit codes: 0 search ran, 2 usage, 3 index refresh failed (search deliberately
-not run), 4 no index for this project.
+not run), 4 no index for this project, 5 search failed (provider rejected the
+request).
 USAGE
 }
 
@@ -88,6 +89,14 @@ except Exception:
     print(raw[:400], file=sys.stderr)
     raise SystemExit(1)
 if not isinstance(rows, list):
+    if isinstance(rows, dict) and rows.get("error"):
+        # grepai search --json exits 0 while printing an error object, where
+        # the plain form exits 1 on stderr. Branching on the exit status alone
+        # would report a dead embedder as an empty corpus, which is the exact
+        # misreading this wrapper exists to prevent - so read the payload.
+        print("grepai-ctx: search failed", file=sys.stderr)
+        print(str(rows["error"]), file=sys.stderr)
+        raise SystemExit(5)
     rows = rows.get("results", [])
 
 if not rows:

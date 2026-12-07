@@ -34,4 +34,28 @@ if [[ "$workspace" = /* ]]; then
       ;;
   esac
 fi
-exec docker exec -i --user "$(id -u):$(id -g)" --env HOME=/tmp --workdir "$workdir" "$container" /usr/local/bin/grepai "$@"
+# Exec as the caller WITH the caller's supplementary groups.
+#
+# `docker exec --user UID:GID` sets exactly one group: the container process is
+# not a member of anything else. Any directory that is writable only through
+# group membership therefore refuses `mkdir .grepai` inside the container while
+# the same mkdir succeeds on the host - which is every group-writable shared
+# checkout, and the failure reads as a broken container rather than a dropped
+# group set.
+#
+# `docker exec` has no --group-add (it rejects the flag; only `docker create`,
+# `docker run` and `docker compose` accept it), so the group set has to be
+# applied INSIDE the container. setgroups(2) needs CAP_SETGID, which a process
+# started as the caller does not have ("setpriv: setgroups failed: Operation
+# not permitted"), so the exec must start privileged and drop immediately via
+# setpriv. Nothing runs as root: setpriv execs grepai with the caller's uid,
+# gid and full group list, and an invalid group id fails closed (rc=1) without
+# exec'ing the child.
+#
+# This grants no capability the caller did not already have. A user who can
+# reach this line can run `docker exec` themselves, i.e. is already root inside
+# the container.
+exec docker exec -i --user 0:0 --env HOME=/tmp --workdir "$workdir" "$container" \
+  setpriv --reuid "$(id -u)" --regid "$(id -g)" \
+  --groups "$(id -G | tr ' ' ',')" \
+  -- /usr/local/bin/grepai "$@"

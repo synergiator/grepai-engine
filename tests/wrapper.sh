@@ -53,6 +53,51 @@ grep -F 'outside the mounted workspace' "$tmp/err2" >/dev/null || {
 }
 rmdir "$tmp-sibling"
 
+# --- supplementary groups: host access must survive into the container ------
+# Exec'ing as uid:gid alone drops the caller's supplementary groups, so a
+# directory writable only through group membership (every group-writable shared
+# checkout) refuses `mkdir .grepai` inside the container while the identical
+# mkdir succeeds on the host. `docker exec` has no --group-add, so the group set
+# has to be applied inside the container. Assert the EXACT reuid/regid/groups so
+# a wrapper that merely forwards the primary group cannot pass: that variant
+# still fails for a caller whose access comes from a secondary group.
+expect_contiguous() {
+  local -n _hay=$1; shift
+  local _needle=("$@") i j n=${#_hay[@]} m=$#
+  for ((i = 0; i + m <= n; i++)); do
+    for ((j = 0; j < m; j++)); do
+      [[ "${_hay[i + j]}" == "${_needle[j]}" ]] || continue 2
+    done
+    return 0
+  done
+  printf 'expected contiguous argv: %s\nactual argv: %s\n' \
+    "${_needle[*]}" "${_hay[*]}" >&2
+  return 1
+}
+host_uid=$(id -u)
+host_gid=$(id -g)
+host_groups=$(id -G | tr ' ' ',')
+(cd "$tmp" && "$root/bin/grepai" mcp-serve)
+# shellcheck disable=SC2034  # read through the nameref inside expect_contiguous
+mapfile -t argv < "$CAPTURE"
+expect_contiguous argv setpriv --reuid "$host_uid" --regid "$host_gid" \
+  --groups "$host_groups" -- /usr/local/bin/grepai mcp-serve || {
+  echo "wrapper does not exec as the caller with the caller's supplementary groups" >&2
+  exit 1
+}
+# setgroups(2) requires CAP_SETGID, which an exec started as the caller does not
+# have. The exec must therefore start privileged and drop inside the container.
+expect_contiguous argv --user 0:0 || {
+  echo 'wrapper cannot apply supplementary groups: exec does not start privileged' >&2
+  exit 1
+}
+# docker exec rejects --group-add ("unknown flag"); a fix that reintroduces it
+# would break every call, so pin its absence.
+if grep -Fxq -- '--group-add' "$CAPTURE"; then
+  echo 'wrapper passed --group-add, which docker exec does not accept' >&2
+  exit 1
+fi
+
 # The engine wrapper is documented as symlinkable onto PATH. Through a symlink
 # it must still locate the REAL checkout's compose.yaml, one level above the
 # symlink's parent. Assert the exact path: a negative check is easy to write

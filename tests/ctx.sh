@@ -22,6 +22,8 @@ case "$1" in
     ;;
   search)
     [ "${MOCK_SEARCH_NO_PROJECT:-0}" = 1 ] && { echo "Error: no grepai project found (run 'grepai init' first)" >&2; exit 1; }
+    # Measured upstream behaviour: --json exits 0 while printing an error object.
+    [ -n "${MOCK_SEARCH_JSON_ERROR:-}" ] && { printf '%s' "$MOCK_SEARCH_JSON_ERROR"; exit 0; }
     cat "$MOCK_RESULTS"
     ;;
 esac
@@ -74,6 +76,49 @@ if ! "$tmp/grepai-ctx" "anything" >"$tmp/out3" 2>&1; then
 fi
 grep -q 'no results' "$tmp/out3" || fail "empty results not reported plainly: $(cat "$tmp/out3")"
 grep -q 'has no index' "$tmp/out3" && fail "reported an empty result as a missing index"
+
+# --- an error payload must never read as 'no results' ----------------------
+# Measured upstream behaviour: `grepai search --json` exits 0 while printing
+# {"error": "..."} to stdout, where the non-json form exits 1 on stderr. A
+# caller that only branches on the exit status therefore reports a total
+# embedder outage as an empty corpus - the exact failure this wrapper exists to
+# prevent. The guard must read the payload, not just the status.
+results <<JSON
+[]
+JSON
+: > "$CALLS"
+rc=0
+MOCK_SEARCH_JSON_ERROR='{"error": "OpenAI returned status 401: invalid_api_key"}' \
+  "$tmp/grepai-ctx" "anything" >"$tmp/out5" 2>"$tmp/err5" || rc=$?
+[ "$rc" -ne 0 ] || fail "exit 0 when search printed an error payload: $(cat "$tmp/out5")"
+[ "$rc" -eq 5 ] || fail "expected exit 5 for a provider error payload, got $rc"
+case "$(cat "$tmp/out5")" in *'no results'*) fail "an error payload was reported as an empty corpus: $(cat "$tmp/out5")" ;; esac
+grep -q '401' "$tmp/err5" || fail "the provider's message was not surfaced: $(cat "$tmp/err5")"
+grep -q 'search failed' "$tmp/err5" || fail "the failure was not named as a search failure: $(cat "$tmp/err5")"
+
+# The live shape that misled us: the tree is ALREADY up to date, so the refresh
+# legitimately succeeds ("0 reindexed") and only the search hits the dead
+# embedder. An up-to-date index must not turn an outage into an empty result.
+: > "$CALLS"
+rc=0
+MOCK_SEARCH_JSON_ERROR='{"error": "OpenAI returned status 401: invalid_api_key"}' \
+  "$tmp/grepai-ctx" "refuse writes" >"$tmp/out6" 2>"$tmp/err6" || rc=$?
+[ "$rc" -ne 0 ] || fail "up-to-date tree + dead embedder exited 0: $(cat "$tmp/out6")"
+[ "$rc" -eq 5 ] || fail "expected exit 5 with an up-to-date tree and a dead embedder, got $rc"
+[ "$(cat "$CALLS")" = "$(printf 'index\nsearch')" ] || fail "expected the refresh to still run first, got: $(tr '\n' ' ' < "$CALLS")"
+case "$(cat "$tmp/out6")" in *'no results'*) fail "an up-to-date index masked the outage as 'no results': $(cat "$tmp/out6")" ;; esac
+
+# A well-formed payload that is not a list and carries no error key stays a
+# plain empty result - the guard must not turn every unexpected shape into a
+# failure.
+results <<JSON
+{"results": []}
+JSON
+: > "$CALLS"
+if ! "$tmp/grepai-ctx" "anything" >"$tmp/out7" 2>&1; then
+  fail "a {\"results\": []} payload should still succeed: $(cat "$tmp/out7")"
+fi
+grep -q 'no results' "$tmp/out7" || fail "{\"results\": []} not reported as empty: $(cat "$tmp/out7")"
 
 # --- low scores are labelled, not presented as an answer -------------------
 # Vector search never returns an empty set, so a weak match and a strong one
