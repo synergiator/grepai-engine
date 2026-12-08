@@ -18,13 +18,21 @@ import (
 )
 
 type gateway struct {
-	proxy                                      *httputil.ReverseProxy
+	proxy                                      http.Handler
 	admitted                                   chan struct{} // bounds both in-flight and waiting requests
 	workers                                    chan struct{}
 	interval, timeout                          time.Duration
 	mu                                         sync.Mutex
 	next                                       time.Time
 	total, rejected, canceled, active, waiting atomic.Int64
+	// Upstream outcome counters. These observe what the provider answered; they
+	// never change it. 429 is counted separately because it is the only status
+	// that carries a machine-readable "wait this long" hint, and it is the
+	// signal a rate pacer needs. upstream_errors_total counts every 5xx and
+	// 429, so a provider that degrades without saying "too many requests" is
+	// still visible.
+	upstream429    atomic.Int64
+	upstreamErrors atomic.Int64
 }
 
 func newGateway(upstream string, rpm, concurrency, queue int, timeout time.Duration) (*gateway, error) {
@@ -35,13 +43,87 @@ func newGateway(upstream string, rpm, concurrency, queue int, timeout time.Durat
 	if rpm < 1 || concurrency < 1 || queue < 0 || timeout <= 0 {
 		return nil, fmt.Errorf("invalid gateway limits")
 	}
-	return &gateway{proxy: httputil.NewSingleHostReverseProxy(u), admitted: make(chan struct{}, concurrency+queue), workers: make(chan struct{}, concurrency), interval: time.Minute / time.Duration(rpm), timeout: timeout}, nil
+	g := &gateway{
+		admitted: make(chan struct{}, concurrency+queue),
+		workers:  make(chan struct{}, concurrency),
+		interval: time.Minute / time.Duration(rpm),
+		timeout:  timeout,
+	}
+	g.proxy = observe(g, httputil.NewSingleHostReverseProxy(u))
+	return g, nil
+}
+
+// observe wraps the proxy so the provider's answer can be counted and logged
+// without being altered. Returning the proxy's response untouched is the whole
+// contract: a caller must see exactly what the provider sent, including 429 and
+// its Retry-After. Anything else would hide the condition from grepai and make
+// the counters describe a response nobody received.
+func observe(g *gateway, inner http.Handler) http.Handler {
+	// Count only requests the gateway actually paced. Model discovery and other
+	// passthrough endpoints are not rate limited, so their failures belong to a
+	// different question; counting them here would make the embedding counters
+	// look like they moved when nothing embedding-related happened.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/embed" && r.URL.Path != "/api/embeddings" {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		rec := &statusRecorder{ResponseWriter: w}
+		inner.ServeHTTP(rec, r)
+		g.noteUpstream(r.URL.Path, rec.status, rec.Header().Get("Retry-After"))
+	})
+}
+
+// statusRecorder remembers the status and headers the upstream produced while
+// passing everything straight through.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	wrote  bool
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if !s.wrote {
+		s.status = code
+		s.wrote = true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if !s.wrote {
+		// An implicit 200: the handler wrote a body without calling WriteHeader.
+		s.status = http.StatusOK
+		s.wrote = true
+	}
+	return s.ResponseWriter.Write(b)
+}
+
+// noteUpstream records one completed paced request's outcome.
+func (g *gateway) noteUpstream(path string, status int, retryAfter string) {
+	switch {
+	case status == http.StatusTooManyRequests:
+		g.upstream429.Add(1)
+		g.upstreamErrors.Add(1)
+		// Logged at every occurrence, not sampled: a quota rejection is rare and
+		// each one is evidence. Retry-After is included because it is the one
+		// number that makes the line actionable, and its absence is itself worth
+		// seeing ("provider rejected without saying when to come back").
+		if retryAfter == "" {
+			log.Printf("upstream 429 %s: provider rejected the request without Retry-After", path)
+			return
+		}
+		log.Printf("upstream 429 %s: retry after %s", path, retryAfter)
+	case status >= 500:
+		g.upstreamErrors.Add(1)
+		log.Printf("upstream %d %s", status, path)
+	}
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/metrics" {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		fmt.Fprintf(w, "# TYPE grepai_gateway_requests_total counter\ngrepai_gateway_requests_total %d\n# TYPE grepai_gateway_rejected_total counter\ngrepai_gateway_rejected_total %d\n# TYPE grepai_gateway_canceled_total counter\ngrepai_gateway_canceled_total %d\n# TYPE grepai_gateway_inflight gauge\ngrepai_gateway_inflight %d\n# TYPE grepai_gateway_waiting gauge\ngrepai_gateway_waiting %d\n", g.total.Load(), g.rejected.Load(), g.canceled.Load(), g.active.Load(), g.waiting.Load())
+		fmt.Fprintf(w, "# TYPE grepai_gateway_requests_total counter\ngrepai_gateway_requests_total %d\n# TYPE grepai_gateway_rejected_total counter\ngrepai_gateway_rejected_total %d\n# TYPE grepai_gateway_canceled_total counter\ngrepai_gateway_canceled_total %d\n# TYPE grepai_gateway_inflight gauge\ngrepai_gateway_inflight %d\n# TYPE grepai_gateway_waiting gauge\ngrepai_gateway_waiting %d\n# TYPE grepai_gateway_upstream_429_total counter\ngrepai_gateway_upstream_429_total %d\n# TYPE grepai_gateway_upstream_errors_total counter\ngrepai_gateway_upstream_errors_total %d\n", g.total.Load(), g.rejected.Load(), g.canceled.Load(), g.active.Load(), g.waiting.Load(), g.upstream429.Load(), g.upstreamErrors.Load())
 		return
 	}
 	// Non-embedding endpoints, such as model discovery, are not rate limited.
