@@ -34,6 +34,31 @@ if [[ "$workspace" = /* ]]; then
       ;;
   esac
 fi
+# Wait for the embedding adapter before handing over to grepai.
+#
+# Without this the first call after a start fails with a bare "connection
+# refused", which reads like a broken container. The adapter binds its port a
+# moment after supervisord launches it, and refuses to start at all when its
+# provider configuration is missing - in which case waiting forever would be
+# wrong, so the loop is bounded and the message names the real cause.
+if [[ "${GREPAI_SKIP_READY:-}" != "1" ]]; then
+  ready=0
+  for _ in $(seq 1 20); do
+    if docker exec "$container" curl -fsS --max-time 1 \
+         http://127.0.0.1:11436/healthz >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$ready" != 1 ]]; then
+    echo "grepai: embedding adapter is not ready on 127.0.0.1:11436" >&2
+    echo "  The adapter refuses to start when its provider configuration is" >&2
+    echo "  missing or invalid. Check the container logs:" >&2
+    echo "    grepai-engine logs" >&2
+    exit 2
+  fi
+fi
 # Exec as the caller WITH the caller's supplementary groups.
 #
 # `docker exec --user UID:GID` sets exactly one group: the container process is

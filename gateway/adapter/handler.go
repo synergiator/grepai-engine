@@ -1,0 +1,306 @@
+// The OpenAI-compatible request handler.
+//
+// Everything here exists to keep one promise to grepai: it sees a working
+// OpenAI embeddings endpoint, or it sees a real error with the provider's
+// reason attached. In particular it never sees an empty 200, because an empty
+// result later reads as "no matches" and there is no way to tell that apart
+// from a genuine absence.
+package adapter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+)
+
+// responseBufferLimit bounds how much of a successful response is held in
+// memory so its model name can be restored. A real response is a few hundred
+// KB (2000 x 1024 floats is ~8 MB of JSON as the very worst case); beyond the
+// limit the body is streamed unrewritten rather than buffered.
+const responseBufferLimit = 32 << 20
+
+// embeddingsRequest is the subset of the OpenAI request the adapter needs.
+// Everything else is forwarded untouched, so a caller using fields the
+// adapter does not know about still works.
+type embeddingsRequest struct {
+	Model string          `json:"model"`
+	Input json.RawMessage `json:"input"`
+}
+
+func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Path == "/metrics":
+		a.handleMetrics(w, r)
+	case r.URL.Path == "/healthz":
+		// Readiness: answering at all means config validated and the port
+		// bound, which is what the wrapper waits for.
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	case r.URL.Path == "/v1/embeddings":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed", nil)
+			return
+		}
+		a.handleEmbeddings(w, r)
+	case r.URL.Path == "/v1/models":
+		a.handleModels(w, r)
+	default:
+		writeError(w, http.StatusNotFound, "not found", nil)
+	}
+}
+
+// handleModels serves the configured model names from config. It deliberately
+// does not proxy: model discovery should not depend on provider health, and
+// an extra round trip buys nothing.
+func (a *Adapter) handleModels(w http.ResponseWriter, r *http.Request) {
+	ids := []string{}
+	seen := map[string]bool{}
+	for _, p := range []Provider{a.cfg.Primary, a.cfg.Fallback} {
+		if p.Configured() && !seen[p.Model] {
+			seen[p.Model] = true
+			ids = append(ids, p.Model)
+		}
+	}
+	type model struct {
+		ID     string `json:"id"`
+		Object string `json:"object"`
+	}
+	out := struct {
+		Object string  `json:"object"`
+		Data   []model `json:"data"`
+	}{Object: "list"}
+	for _, id := range ids {
+		out.Data = append(out.Data, model{ID: id, Object: "model"})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleEmbeddings performs one attempt against the selected provider.
+//
+// The body is buffered once and forwarded as a byte slice rather than a
+// stream. That is what makes Stage 2's replay possible: forwarding r.Body
+// directly would consume it, and the second attempt would send nothing.
+func (a *Adapter) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
+	// Budget: the adapter must always answer before grepai's 60s ceiling, or
+	// the caller abandons work the adapter is still doing. The overall
+	// deadline is the backstop; the attempt deadline is what a single
+	// provider call may take.
+	ctx, cancel := context.WithTimeout(r.Context(), a.cfg.OverallTimeout)
+	defer cancel()
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, a.cfg.MaxBody+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "could not read request body", nil)
+		return
+	}
+	if int64(len(body)) > a.cfg.MaxBody {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large", nil)
+		return
+	}
+
+	var req embeddingsRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "malformed JSON body", nil)
+		return
+	}
+	if len(req.Input) == 0 {
+		writeError(w, http.StatusBadRequest, "input is required", nil)
+		return
+	}
+
+	provider, ok := a.selectProvider(ctx)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "no provider is healthy", nil)
+		return
+	}
+
+	a.attempt(ctx, w, provider, body, req.Model)
+}
+
+// attempt sends one request to one provider and writes the outcome.
+func (a *Adapter) attempt(ctx context.Context, w http.ResponseWriter, p Provider, body []byte, clientModel string) {
+	attemptCtx, cancel := context.WithTimeout(ctx, a.cfg.AttemptTimeout)
+	defer cancel()
+
+	resp, err := a.forward(attemptCtx, p, body, clientModel)
+	if err != nil {
+		a.noteRequest(p, http.StatusBadGateway)
+		log.Printf("adapter: provider %s transport error: %v", p.Name, err)
+		failures := []providerFailure{{Name: p.Name, Status: http.StatusBadGateway, Error: "transport error"}}
+		writeError(w, http.StatusBadGateway, "provider unavailable", failures)
+		return
+	}
+	defer resp.Body.Close()
+
+	// A non-2xx is buffered: it is small, and its status and any Retry-After
+	// are what the caller and the pacer need.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		a.noteRequest(p, resp.StatusCode)
+		log.Printf("adapter: provider %s returned %d", p.Name, resp.StatusCode)
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			// Preserve the one machine-readable quota hint the provider gives.
+			if ra := resp.Header.Get("Retry-After"); ra != "" {
+				w.Header().Set("Retry-After", ra)
+			}
+			writeError(w, http.StatusTooManyRequests, "provider rate limited", nil)
+			return
+		}
+		failures := []providerFailure{{
+			Name:   p.Name,
+			Status: resp.StatusCode,
+			Error:  strings.TrimSpace(string(errBody)),
+		}}
+		writeError(w, resp.StatusCode, "provider rejected the request", failures)
+		return
+	}
+
+	// Success: restore the model name the caller asked for, then send.
+	a.noteRequest(p, resp.StatusCode)
+	a.passThrough(w, resp, clientModel)
+}
+
+// passThrough copies a successful provider response to the caller, restoring
+// the client's model name when the body is small enough to rewrite.
+func (a *Adapter) passThrough(w http.ResponseWriter, resp *http.Response, clientModel string) {
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, responseBufferLimit+1))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "could not read provider response", nil)
+		return
+	}
+	if len(buf) > responseBufferLimit {
+		// Too large to rewrite: forward as-is rather than buffering more.
+		copyHeaders(w, resp)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(buf)
+		return
+	}
+
+	rewritten := rewriteModel(buf, clientModel)
+	copyHeaders(w, resp)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(rewritten)
+}
+
+// rewriteModel replaces the response's model field with the caller's name.
+// A body that is not JSON, or has no model, is returned unchanged: this is a
+// cosmetic correction and must never be a reason to fail a working response.
+func rewriteModel(body []byte, model string) []byte {
+	if model == "" {
+		return body
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body
+	}
+	if _, ok := obj["model"]; !ok {
+		return body
+	}
+	enc, err := json.Marshal(model)
+	if err != nil {
+		return body
+	}
+	obj["model"] = enc
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// forward sends the request to one provider. It rewrites the model to the
+// provider's own name and sets Content-Length and GetBody so the same bytes
+// can be replayed on a later attempt.
+func (a *Adapter) forward(ctx context.Context, p Provider, body []byte, clientModel string) (*http.Response, error) {
+	outBody, err := withModel(body, p.Model)
+	if err != nil {
+		return nil, err
+	}
+
+	u := *p.BaseURL
+	u.Path = singleJoin(u.Path, "/embeddings")
+	u.RawQuery = ""
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(outBody))
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = int64(len(outBody))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(outBody)), nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if p.Authenticated {
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+	return a.client.Do(req)
+}
+
+// withModel returns body with its model field set to model, leaving every
+// other field untouched.
+func withModel(body []byte, model string) ([]byte, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return nil, err
+	}
+	enc, err := json.Marshal(model)
+	if err != nil {
+		return nil, err
+	}
+	obj["model"] = enc
+	return json.Marshal(obj)
+}
+
+// providerFailure is one provider's reason for not serving a request.
+type providerFailure struct {
+	Name   string `json:"name"`
+	Status int    `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
+type errorBody struct {
+	Error struct {
+		Message   string            `json:"message"`
+		Providers []providerFailure `json:"providers,omitempty"`
+	} `json:"error"`
+}
+
+// writeError emits the stable error schema. tests/ctx.sh surfaces a provider's
+// status to the user, so the numeric status must be present, not paraphrased.
+func writeError(w http.ResponseWriter, status int, message string, failures []providerFailure) {
+	var b errorBody
+	b.Error.Message = message
+	b.Error.Providers = failures
+	writeJSON(w, status, b)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, `{"error":{"message":"encoding failure"}}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// copyHeaders copies provider headers the caller may care about, skipping the
+// ones the adapter owns.
+func copyHeaders(w http.ResponseWriter, resp *http.Response) {
+	for k, vs := range resp.Header {
+		switch http.CanonicalHeaderKey(k) {
+		case "Content-Length", "Content-Type", "Connection", "Transfer-Encoding":
+			continue
+		}
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+}

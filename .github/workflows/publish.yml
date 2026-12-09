@@ -54,6 +54,16 @@ jobs:
         working-directory: gateway
         run: go test -race ./...
 
+      - name: Vet
+        working-directory: gateway
+        run: go vet ./...
+
+      # Mutation checks: each case is a change that SHOULD break the suite.
+      # A test that cannot fail is not a test, and these are the behaviours
+      # most likely to be simplified back out by a later edit.
+      - name: Mutation checks
+        run: bash tests/mutation.sh
+
       - name: Test host wrappers
         run: |
           chmod +x bin/grepai bin/grepai-engine tests/wrapper.sh tests/ctx.sh
@@ -88,7 +98,15 @@ jobs:
           set -euo pipefail
           tag="$IMAGE:build-$ARCH"
           docker run --rm --entrypoint /usr/local/bin/grepai "$tag" version
-          cid=$(docker run -d "$tag")
+          # The adapter fails closed without provider configuration, so the
+          # smoke test supplies dummy values. Without them the adapter exits
+          # and nothing on 11436 answers - which would look like a broken
+          # image rather than the intended refusal.
+          cid=$(docker run -d \
+            -e ADAPTER_PRIMARY_URL=http://127.0.0.1:1/v1 \
+            -e ADAPTER_PRIMARY_MODEL=smoke-model \
+            -e ADAPTER_PRIMARY_AUTH=false \
+            "$tag")
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           ready=false
           for _ in {1..45}; do
@@ -101,6 +119,17 @@ jobs:
           # build that lost them should fail here rather than ship silently.
           docker exec "$cid" curl -fsS http://127.0.0.1:11435/metrics \
             | grep -q 'grepai_gateway_upstream_429_total'
+          # The adapter must be running and serving. Assert the process is
+          # alive, not merely that the port answers: a metric string can
+          # survive in the image while the binary fails to start.
+          adapter=false
+          for _ in {1..20}; do
+            if docker exec "$cid" curl -fsS http://127.0.0.1:11436/healthz >/dev/null; then adapter=true; break; fi
+            sleep 1
+          done
+          if [[ "$adapter" != true ]]; then docker logs "$cid"; exit 1; fi
+          docker exec "$cid" curl -fsS http://127.0.0.1:11436/metrics \
+            | grep -q 'grepai_adapter_requests_total'
           docker rm -f "$cid" >/dev/null
           trap - EXIT
 
