@@ -13,6 +13,19 @@ if [ "\${1:-}" = inspect ]; then
   printf '%s\n' "$tmp"
   exit 0
 fi
+# The readiness gate polls the adapter's health endpoint through docker exec.
+# Answer healthy so the existing cases exercise the path they are about; the
+# not-ready case below flips this.
+if [ "\${1:-}" = exec ] && [ "\${MOCK_ADAPTER_DOWN:-}" != 1 ]; then
+  case "\$*" in
+    *healthz*) exit 0 ;;
+  esac
+fi
+if [ "\${1:-}" = exec ] && [ "\${MOCK_ADAPTER_DOWN:-}" = 1 ]; then
+  case "\$*" in
+    *healthz*) exit 7 ;;
+  esac
+fi
 printf '%s\n' "\$@" > "\$CAPTURE"
 MOCK
 chmod +x "$tmp/docker"
@@ -108,3 +121,25 @@ grep -Fx -- "$root/compose.yaml" "$CAPTURE" >/dev/null || {
   echo "engine wrapper did not resolve the real compose.yaml through a symlink: $(cat "$CAPTURE")" >&2
   exit 1
 }
+
+# --- adapter readiness gate -------------------------------------------------
+# A missing provider configuration makes the adapter refuse to start, so the
+# wrapper must fail with a message naming that cause. A bare "connection
+# refused" from the first grepai call reads as a broken container.
+if (cd "$tmp" && MOCK_ADAPTER_DOWN=1 "$root/bin/grepai" mcp-serve) 2>"$tmp/err3"; then
+  echo 'wrapper ran grepai while the adapter was not ready' >&2
+  exit 1
+fi
+grep -F 'embedding adapter is not ready' "$tmp/err3" >/dev/null || {
+  echo "wrapper did not explain the readiness failure: $(cat "$tmp/err3")" >&2
+  exit 1
+}
+if grep -Fq 'connection refused' "$tmp/err3"; then
+  echo 'wrapper leaked a raw connection refusal instead of a reason' >&2
+  exit 1
+fi
+# When the adapter is ready, the same call must reach grepai.
+(cd "$tmp" && "$root/bin/grepai" mcp-serve)
+grep -Fx -- 'mcp-serve' "$CAPTURE" >/dev/null
+
+echo 'wrapper.sh: all checks passed'
