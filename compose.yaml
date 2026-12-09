@@ -16,6 +16,22 @@ services:
       # concurrent requests 503 at 30s, peak latency 35s). A dropped file reads
       # as "no matches" later, which is the worst possible failure.
       GATEWAY_QUEUE_TIMEOUT: ${GATEWAY_QUEUE_TIMEOUT:-300s}
+      # Embedding adapter: grepai talks to this on 127.0.0.1:11436 and it
+      # forwards to a provider. Endpoints and keys are supplied by the host
+      # (compose env or an env_file), never committed: this repository is
+      # public. Provider names appear in metric labels, so they are restricted
+      # to [a-z0-9_-]+.
+      ADAPTER_PRIMARY_URL: ${ADAPTER_PRIMARY_URL:-}
+      ADAPTER_PRIMARY_MODEL: ${ADAPTER_PRIMARY_MODEL:-}
+      ADAPTER_PRIMARY_KEY: ${ADAPTER_PRIMARY_KEY:-}
+      ADAPTER_PRIMARY_AUTH: ${ADAPTER_PRIMARY_AUTH:-true}
+      # Optional. Left empty the adapter does not start, because it fails
+      # closed rather than serving a providerless endpoint.
+      ADAPTER_FALLBACK_URL: ${ADAPTER_FALLBACK_URL:-}
+      ADAPTER_FALLBACK_MODEL: ${ADAPTER_FALLBACK_MODEL:-}
+      ADAPTER_FALLBACK_KEY: ${ADAPTER_FALLBACK_KEY:-}
+      ADAPTER_FALLBACK_AUTH: ${ADAPTER_FALLBACK_AUTH:-true}
+      ADAPTER_OVERALL_TIMEOUT: ${ADAPTER_OVERALL_TIMEOUT:-55s}
     volumes:
       - type: bind
         source: ${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE to an existing absolute directory}
