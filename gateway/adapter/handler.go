@@ -127,9 +127,14 @@ func (a *Adapter) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 // attemptResult is one provider's answer to one request, before any decision.
 type attemptResult struct {
 	provider Provider
-	// resp is non-nil only for a 2xx; error bodies are consumed here so the
-	// decision about whether to fail over happens with full information.
-	resp     *http.Response
+	// ok marks a 2xx whose body was read inside the attempt. The body is
+	// buffered here rather than returned as a stream because the attempt
+	// context is cancelled when this function returns: reading afterwards
+	// fails with a context error, which surfaces as a bogus 502 on a request
+	// the provider answered correctly.
+	ok       bool
+	header   http.Header
+	body     []byte
 	status   int
 	errBody  []byte
 	retryAft string
@@ -165,10 +170,9 @@ func (a *Adapter) attempt(ctx context.Context, w http.ResponseWriter, first Prov
 
 	// A successful attempt at the end of the chain is the common case and the
 	// one that must be fastest.
-	if last := results[len(results)-1]; last.resp != nil {
-		defer last.resp.Body.Close()
+	if last := results[len(results)-1]; last.ok {
 		a.noteRequest(last.provider, last.status)
-		a.passThrough(w, last.resp, clientModel)
+		a.passThrough(w, last, clientModel)
 		return
 	}
 
@@ -193,7 +197,22 @@ func (a *Adapter) tryProvider(ctx context.Context, p Provider, body []byte, clie
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return attemptResult{provider: p, resp: resp, status: resp.StatusCode}
+		// Read inside the attempt: the context is cancelled on return.
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, responseBufferLimit+1))
+		resp.Body.Close()
+		if readErr != nil {
+			log.Printf("adapter: provider %s response unreadable: %v", p.Name, readErr)
+			a.noteRequest(p, http.StatusBadGateway)
+			return attemptResult{provider: p, status: http.StatusBadGateway, err: readErr, failover: true}
+		}
+		a.markHealthy(p)
+		return attemptResult{
+			provider: p,
+			ok:       true,
+			header:   resp.Header.Clone(),
+			body:     body,
+			status:   resp.StatusCode,
+		}
 	}
 
 	// Error bodies are small and are consumed here: the decision to fail over
@@ -303,27 +322,17 @@ func retryAfterLess(a, b string) bool {
 	return da < db
 }
 
-// passThrough copies a successful provider response to the caller, restoring
-// the client's model name when the body is small enough to rewrite.
-func (a *Adapter) passThrough(w http.ResponseWriter, resp *http.Response, clientModel string) {
-	buf, err := io.ReadAll(io.LimitReader(resp.Body, responseBufferLimit+1))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "could not read provider response", nil)
-		return
+// passThrough writes a successful provider response to the caller, restoring
+// the client's model name.
+func (a *Adapter) passThrough(w http.ResponseWriter, r attemptResult, clientModel string) {
+	body := r.body
+	if len(body) <= responseBufferLimit {
+		body = rewriteModel(body, clientModel)
 	}
-	if len(buf) > responseBufferLimit {
-		// Too large to rewrite: forward as-is rather than buffering more.
-		copyHeaders(w, resp)
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(buf)
-		return
-	}
-
-	rewritten := rewriteModel(buf, clientModel)
-	copyHeaders(w, resp)
+	copyHeaderMap(w, r.header)
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(rewritten)
+	w.WriteHeader(r.status)
+	_, _ = w.Write(body)
 }
 
 // rewriteModel replaces the response's model field with the caller's name.
@@ -429,10 +438,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(body)
 }
 
-// copyHeaders copies provider headers the caller may care about, skipping the
-// ones the adapter owns.
-func copyHeaders(w http.ResponseWriter, resp *http.Response) {
-	for k, vs := range resp.Header {
+// copyHeaderMap copies provider headers the caller may care about, skipping
+// the ones the adapter owns.
+func copyHeaderMap(w http.ResponseWriter, header http.Header) {
+	for k, vs := range header {
 		switch http.CanonicalHeaderKey(k) {
 		case "Content-Length", "Content-Type", "Connection", "Transfer-Encoding":
 			continue

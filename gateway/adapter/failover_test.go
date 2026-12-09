@@ -385,3 +385,33 @@ func TestNoProviderHealthyReturns503(t *testing.T) {
 		t.Fatalf("status %d, want 503", rr.Code)
 	}
 }
+
+// TestSuccessfulBodyIsReadableAfterAttempt is a regression test for a real
+// bug: the attempt context was cancelled when tryProvider returned, so
+// reading the response body afterwards failed and a perfectly good provider
+// answer surfaced as a 502. Every test passed because each stub response was
+// small enough to be buffered by the transport before the cancel took effect,
+// which is exactly why this test sends a body large enough to span reads and
+// asserts the content, not just the status.
+func TestSuccessfulBodyIsReadableAfterAttempt(t *testing.T) {
+	// ~2 MiB of JSON, far larger than one read or the transport's buffer.
+	big := strings.Repeat("a", 2<<20)
+	primary := newStub(t, false, func(w http.ResponseWriter, body string) {
+		io.WriteString(w, `{"object":"list","model":"primary-model","data":[{"embedding":"`+big+`"}]}`)
+	})
+	fallback := newStub(t, false, nil)
+	a := newFallbackAdapter(t, primary.URL, fallback.URL)
+
+	rr := httptest.NewRecorder()
+	a.ServeHTTP(rr, postJSON("/v1/embeddings", `{"model":"client-name","input":["x"]}`))
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200: %s", rr.Code, rr.Body.String()[:200])
+	}
+	if rr.Body.Len() < 2<<20 {
+		t.Fatalf("body truncated: %d bytes", rr.Body.Len())
+	}
+	if !strings.Contains(rr.Body.String(), `"model":"client-name"`) {
+		t.Fatal("model not restored in a large body")
+	}
+}

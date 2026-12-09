@@ -167,6 +167,15 @@ func (a *Adapter) markUnhealthy(p Provider) {
 	a.probes[p.Name] = probeResult{healthy: false, at: time.Now()}
 }
 
+// markHealthy records a successful real request. It updates the same cache the
+// probe uses, so a recovered provider is reflected without waiting for the
+// probe TTL, and the gauge and selection state stay consistent.
+func (a *Adapter) markHealthy(p Provider) {
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	a.probes[p.Name] = probeResult{healthy: true, at: time.Now()}
+}
+
 // degraded reports whether the primary's cached state is unhealthy. It is
 // derived from the probe cache rather than set per request: a per-request
 // gauge is racy and lets a concurrent healthy request erase a real failover.
