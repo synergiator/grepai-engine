@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 )
 
 // writeMetrics emits the adapter's metrics in Prometheus text format.
@@ -21,6 +22,7 @@ func (a *Adapter) writeMetrics(w io.Writer) {
 	byProvider := copyInt64Map(a.counters.byProvider)
 	errs := copyInt64Map(a.counters.errors)
 	credReject := copyInt64Map(a.counters.credReject)
+	pairs := copyInt64Map(a.counters.failoverPairs)
 	lastProbe := make(map[string]float64, len(a.counters.lastProbe))
 	for k, v := range a.counters.lastProbe {
 		lastProbe[k] = float64(v.Unix())
@@ -34,6 +36,16 @@ func (a *Adapter) writeMetrics(w io.Writer) {
 
 	fmt.Fprintf(w, "# TYPE grepai_adapter_requests_total counter\ngrepai_adapter_requests_total %d\n", requests)
 	fmt.Fprintf(w, "# TYPE grepai_adapter_failovers_total counter\ngrepai_adapter_failovers_total %d\n", failovers)
+	// The labelled breakdown names both ends of the switch, so an operator can
+	// tell "primary died" from "primary was rate limited".
+	fmt.Fprintf(w, "# TYPE grepai_adapter_failovers_by_route_total counter\n")
+	for _, k := range sortedKeys(pairs) {
+		i := strings.Index(k, "->")
+		if i < 0 {
+			continue
+		}
+		fmt.Fprintf(w, "grepai_adapter_failovers_by_route_total{from=\"%s\",to=\"%s\"} %d\n", k[:i], k[i+2:], pairs[k])
+	}
 	fmt.Fprintf(w, "# TYPE grepai_adapter_degraded gauge\ngrepai_adapter_degraded %d\n", degraded)
 
 	writeLabeled(w, "grepai_adapter_provider_requests_total", "counter", "provider", byProvider)
