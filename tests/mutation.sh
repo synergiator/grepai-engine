@@ -89,9 +89,9 @@ open(p,"w").write(t.replace(old,"""	case status == http.StatusUnauthorized:
 mutate handler.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="	rewritten := rewriteModel(buf, clientModel)"
+old="		body = rewriteModel(body, clientModel)"
 assert old in t, "rewrite call not found"
-open(p,"w").write(t.replace(old,"	rewritten := buf"))
+open(p,"w").write(t.replace(old,"		_ = clientModel"))
 ' TestEmbeddingsForwardedAndModelRewrittenBothWays "response model not restored to the caller name"
 
 mutate handler.go '
@@ -169,6 +169,16 @@ assert old in t, "cooldown check not found"
 open(p,"w").write(t.replace(old,"""	_, _ = a.cooldowns[p.Name]
 	return false"""))
 ' Test429CooldownSkipsProviderNextTime "Retry-After cooldown ignored"
+
+mutate handler.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		body, readErr := io.ReadAll(io.LimitReader(resp.Body, responseBufferLimit+1))
+		resp.Body.Close()"""
+assert old in t, "in-attempt body read not found"
+open(p,"w").write(t.replace(old,"""		body, readErr := []byte{}, error(nil)
+		_ = resp"""))
+' TestSuccessfulBodyIsReadableAfterAttempt "response body read outside the attempt (context already cancelled)"
 
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)" >&2
