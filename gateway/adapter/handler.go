@@ -15,7 +15,6 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // responseBufferLimit bounds how much of a successful response is held in
@@ -34,6 +33,13 @@ type embeddingsRequest struct {
 
 func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
+	case r.URL.Path == "/metrics":
+		a.handleMetrics(w, r)
+	case r.URL.Path == "/healthz":
+		// Readiness: answering at all means config validated and the port
+		// bound, which is what the wrapper waits for.
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
 	case r.URL.Path == "/v1/embeddings":
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed", nil)
@@ -298,6 +304,3 @@ func copyHeaders(w http.ResponseWriter, resp *http.Response) {
 		}
 	}
 }
-
-// nowSeconds is a test seam for the metrics timestamp.
-var nowSeconds = func() float64 { return float64(time.Now().Unix()) }
