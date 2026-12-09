@@ -1,57 +1,188 @@
 name: Build and publish image
+
+# Publishes a multi-arch (linux/amd64, linux/arm64) image to GHCR.
+#
+# Each platform is built on its OWN native runner, never under emulation:
+#   ubuntu-latest    -> linux/amd64
+#   ubuntu-24.04-arm -> linux/arm64   (free on public repositories)
+#
+# Why not buildx+QEMU on one runner: the smoke test boots Ollama inside the
+# container, and emulated startup is both slow and unrepresentative. Native
+# runners make the smoke test meaningful on both architectures, which is the
+# whole point of publishing arm64 in the first place.
+
 on:
   workflow_dispatch:
+  push:
+    tags: [ '*.*.*' ]
+
 permissions:
   contents: read
   packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
 jobs:
+  # Native build + smoke test per architecture. Nothing is pushed here, so a
+  # failing platform cannot leave a half-published manifest behind.
+  #
+  # The per-arch digest is passed to the merge job through an artifact: a
+  # matrix job's outputs are NOT aggregated under needs.<job>.outputs, so
+  # reading them from there would silently pick up only one platform.
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25'
           cache: false
+
       - name: Test gateway
         working-directory: gateway
         run: go test -race ./...
-      - name: Test host wrapper
+
+      - name: Test host wrappers
         run: |
-          chmod +x bin/grepai bin/grepai-engine tests/wrapper.sh
+          chmod +x bin/grepai bin/grepai-engine tests/wrapper.sh tests/ctx.sh
           bash tests/wrapper.sh
+          bash tests/ctx.sh
+
       - name: Sign in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build, smoke-test and publish
+
+      - name: Build
         env:
-          REPOSITORY: ${{ github.repository }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          BRANCH: ${{ github.ref_name }}
           SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
-        shell: bash
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          image="ghcr.io/${REPOSITORY,,}"
-          tag="sha-${GITHUB_SHA::12}"
-          docker build --label "org.opencontainers.image.source=$SOURCE_URL" -t "$image:$tag" .
-          docker run --rm --entrypoint /usr/local/bin/grepai "$image:$tag" version
-          cid=$(docker run -d "$image:$tag")
+          docker build \
+            --label "org.opencontainers.image.source=$SOURCE_URL" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            -t "$IMAGE:build-$ARCH" .
+
+      - name: Smoke test
+        # Runs the image natively on this runner: grepai version, then a real
+        # boot with Ollama and the gateway, then the metrics endpoint.
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:build-$ARCH"
+          docker run --rm --entrypoint /usr/local/bin/grepai "$tag" version
+          cid=$(docker run -d "$tag")
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           ready=false
-          for _ in {1..30}; do
+          for _ in {1..45}; do
             if docker exec "$cid" curl -fsS http://127.0.0.1:11435/api/tags >/dev/null; then ready=true; break; fi
             sleep 2
           done
           if [[ "$ready" != true ]]; then docker logs "$cid"; exit 1; fi
           docker exec "$cid" curl -fsS http://127.0.0.1:11435/metrics >/dev/null
+          # The 429 counters are capability this project added deliberately; a
+          # build that lost them should fail here rather than ship silently.
+          docker exec "$cid" curl -fsS http://127.0.0.1:11435/metrics \
+            | grep -q 'grepai_gateway_upstream_429_total'
           docker rm -f "$cid" >/dev/null
           trap - EXIT
-          docker push "$image:$tag"
-          if [[ "$BRANCH" == "$DEFAULT_BRANCH" && "$GITHUB_REF_TYPE" == branch ]]; then
-            docker tag "$image:$tag" "$image:latest"
-            docker push "$image:latest"
+
+      - name: Push by digest and record it
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:build-$ARCH"
+          digest=$(docker push "$tag" | awk '/digest: sha256:/{print $3}' | tail -1)
+          [[ -n "$digest" ]] || { echo "no digest from push"; exit 1; }
+          mkdir -p digest
+          printf '%s %s\n' "$PLATFORM" "$digest" > "digest/$ARCH.txt"
+          echo "$PLATFORM -> $digest"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digest/${{ matrix.arch }}.txt
+          retention-days: 1
+
+  # Merge the per-architecture images into one tag. The tag name is decided
+  # once here so every platform lands under the same reference.
+  merge:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digest
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Assert both platforms were built
+        run: |
+          set -euo pipefail
+          cat digest/*.txt
+          grep -q '^linux/amd64 ' digest/amd64.txt || { echo 'amd64 digest missing'; exit 1; }
+          grep -q '^linux/arm64 ' digest/arm64.txt || { echo 'arm64 digest missing'; exit 1; }
+
+      - name: Decide tags
+        id: tags
+        run: |
+          set -euo pipefail
+          short="sha-${GITHUB_SHA::12}"
+          tags="$IMAGE:$short"
+          # A semver tag (0.1.0) also publishes :latest and the version itself.
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]] && [[ "$GITHUB_REF_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            tags="$tags
+          $IMAGE:latest
+          $IMAGE:$GITHUB_REF_NAME"
           fi
+          {
+            echo 'tags<<EOF'
+            echo "$tags"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge manifests
+        run: |
+          set -euo pipefail
+          amd=$(awk '{print $2}' digest/amd64.txt)
+          arm=$(awk '{print $2}' digest/arm64.txt)
+          args=()
+          while read -r t; do [[ -n "$t" ]] && args+=(--tag "$t"); done <<< "${{ steps.tags.outputs.tags }}"
+          docker buildx imagetools create "${args[@]}" "$IMAGE@$amd" "$IMAGE@$arm"
+
+      - name: Verify both platforms are present
+        run: |
+          set -euo pipefail
+          ref="$IMAGE:sha-${GITHUB_SHA::12}"
+          out=$(docker buildx imagetools inspect "$ref")
+          echo "$out"
+          echo "$out" | grep -q 'linux/amd64' || { echo 'amd64 missing from final manifest'; exit 1; }
+          echo "$out" | grep -q 'linux/arm64' || { echo 'arm64 missing from final manifest'; exit 1; }
