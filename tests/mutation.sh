@@ -89,17 +89,9 @@ open(p,"w").write(t.replace(old,"""	case status == http.StatusUnauthorized:
 mutate handler.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="writeError(w, http.StatusTooManyRequests, \"provider rate limited\", nil)"
-assert old in t, "429 branch not found"
-open(p,"w").write(t.replace(old,"writeError(w, http.StatusBadGateway, \"provider rate limited\", nil)"))
-' Test429AndRetryAfterPassThroughUnchanged "429 flattened to a generic failure"
-
-mutate handler.go '
-import sys
-p=sys.argv[1]; t=open(p).read()
-old="	rewritten := rewriteModel(buf, clientModel)"
+old="		body = rewriteModel(body, clientModel)"
 assert old in t, "rewrite call not found"
-open(p,"w").write(t.replace(old,"	rewritten := buf"))
+open(p,"w").write(t.replace(old,"		_ = clientModel"))
 ' TestEmbeddingsForwardedAndModelRewrittenBothWays "response model not restored to the caller name"
 
 mutate handler.go '
@@ -117,6 +109,76 @@ old="	if int64(len(body)) > a.cfg.MaxBody {"
 assert old in t, "body cap not found"
 open(p,"w").write(t.replace(old,"	if false {"))
 ' TestBodyOverCapIsRejected "request body cap removed"
+
+mutate handler.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		next, ok := a.nextProvider(p)
+		if !ok {
+			break
+		}"""
+assert old in t, "failover step not found"
+open(p,"w").write(t.replace(old,"""		next, ok := a.nextProvider(p)
+		if !ok || true {
+			break
+		}"""))
+' TestFailoverOnTransportError "failover step removed (no second provider)"
+
+mutate handler.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	resp, err := a.forward(attemptCtx, p, body, clientModel)"""
+assert old in t, "forward call not found"
+open(p,"w").write(t.replace(old,"""	resp, err := a.forward(attemptCtx, p, nil, clientModel)"""))
+' TestFailoverReplaysBody "request body not replayed on the second attempt"
+
+mutate handler.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		failover: resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode >= 500,"""
+assert old in t, "failover classification not found"
+open(p,"w").write(t.replace(old,"""		failover: resp.StatusCode >= 500,"""))
+' TestFailoverOn401IsCountedAsCredentialRejection "401 no longer fails over"
+
+mutate handler.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		failover: resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode >= 500,"""
+assert old in t, "failover classification not found"
+open(p,"w").write(t.replace(old,"""		failover: true,"""))
+' TestNonRetryable4xxDoesNotFailOver "every status fails over, including a malformed request"
+
+mutate handler.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	if all429 {"""
+assert old in t, "all429 branch not found"
+open(p,"w").write(t.replace(old,"""	if false {"""))
+' TestBoth429KeepsQuotaSignal "total quota exhaustion reported as a generic failure"
+
+mutate adapter.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	until, ok := a.cooldowns[p.Name]
+	return ok && time.Now().Before(until)"""
+assert old in t, "cooldown check not found"
+open(p,"w").write(t.replace(old,"""	_, _ = a.cooldowns[p.Name]
+	return false"""))
+' Test429CooldownSkipsProviderNextTime "Retry-After cooldown ignored"
+
+mutate handler.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		body, readErr := io.ReadAll(io.LimitReader(resp.Body, responseBufferLimit+1))
+		resp.Body.Close()"""
+assert old in t, "in-attempt body read not found"
+open(p,"w").write(t.replace(old,"""		body, readErr := []byte{}, error(nil)
+		_ = resp"""))
+' TestSuccessfulBodyIsReadableAfterAttempt "response body read outside the attempt (context already cancelled)"
 
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)" >&2

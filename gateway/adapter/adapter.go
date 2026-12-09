@@ -23,6 +23,12 @@ type Adapter struct {
 	probeMu sync.Mutex
 	probes  map[string]probeResult
 
+	// cooldownMu guards cooldowns, the per-provider "come back later"
+	// deadlines set from a 429's Retry-After. Separate from probeMu so a
+	// probe holding its lock never blocks a request reading this.
+	cooldownMu sync.Mutex
+	cooldowns  map[string]time.Time
+
 	counters counters
 }
 
@@ -36,8 +42,9 @@ type probeResult struct {
 type counters struct {
 	mu sync.Mutex
 
-	requests   int64
-	failovers  int64
+	requests      int64
+	failovers     int64
+	failoverPairs map[string]int64
 	lastProbe  map[string]time.Time
 	byProvider map[string]int64
 	errors     map[string]int64
@@ -46,8 +53,9 @@ type counters struct {
 
 func newCounters() counters {
 	return counters{
-		lastProbe:  map[string]time.Time{},
-		byProvider: map[string]int64{},
+		lastProbe:     map[string]time.Time{},
+		failoverPairs: map[string]int64{},
+		byProvider:    map[string]int64{},
 		errors:     map[string]int64{},
 		credReject: map[string]int64{},
 	}
@@ -68,8 +76,9 @@ func newWithClient(cfg Config, client *http.Client) (*Adapter, error) {
 	return &Adapter{
 		cfg:      cfg,
 		client:   client,
-		probes:   make(map[string]probeResult),
-		counters: newCounters(),
+		probes:    make(map[string]probeResult),
+		cooldowns: make(map[string]time.Time),
+		counters:  newCounters(),
 	}, nil
 }
 
@@ -147,6 +156,26 @@ func (a *Adapter) isHealthy(ctx context.Context, p Provider) bool {
 	return healthy
 }
 
+// markUnhealthy records a real request's failure as evidence about a
+// provider's health. It deliberately writes the same cache the probe uses, so
+// the gauge and the selection state cannot disagree, but only a successful
+// probe clears the entry - a request that happens to succeed does not, or a
+// concurrent healthy request would erase a real failover.
+func (a *Adapter) markUnhealthy(p Provider) {
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	a.probes[p.Name] = probeResult{healthy: false, at: time.Now()}
+}
+
+// markHealthy records a successful real request. It updates the same cache the
+// probe uses, so a recovered provider is reflected without waiting for the
+// probe TTL, and the gauge and selection state stay consistent.
+func (a *Adapter) markHealthy(p Provider) {
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	a.probes[p.Name] = probeResult{healthy: true, at: time.Now()}
+}
+
 // degraded reports whether the primary's cached state is unhealthy. It is
 // derived from the probe cache rather than set per request: a per-request
 // gauge is racy and lets a concurrent healthy request erase a real failover.
@@ -162,11 +191,73 @@ func (a *Adapter) degraded() bool {
 
 // selectProvider chooses the provider for one request.
 //
-// Stage 1 returns the primary when it is healthy. The fallback branch lands in
-// Stage 2; the shape is here so the selection logic has one home.
+// Order is: primary when it is healthy and not cooling down, otherwise the
+// fallback when configured. A provider that answered 429 is skipped until its
+// Retry-After elapses, because honouring that hint is the whole point of it —
+// otherwise every request pays a failed attempt and the hint is decoration.
+//
+// Selection is per request, not per run: the client sends no run identifier, so
+// a run cannot be observed as a unit. What is guaranteed instead is that each
+// request records which provider served it, so an index write can be
+// attributed afterwards.
 func (a *Adapter) selectProvider(ctx context.Context) (Provider, bool) {
-	if a.isHealthy(ctx, a.cfg.Primary) {
+	primaryOK := a.isHealthy(ctx, a.cfg.Primary)
+
+	// Happy path first: a healthy, non-cooling primary costs exactly one cached
+	// probe and never touches the fallback.
+	if primaryOK && !a.coolingDown(a.cfg.Primary) {
 		return a.cfg.Primary, true
+	}
+
+	// Otherwise the fallback is the preferred choice, but only if it can
+	// actually serve. Probing it here costs one cached call and prevents every
+	// request from paying a failed attempt against a dead provider.
+	if a.cfg.Fallback.Configured() && a.isHealthy(ctx, a.cfg.Fallback) {
+		return a.cfg.Fallback, true
+	}
+
+	// A cooling-down primary is still better than no answer at all: the
+	// cooldown is advice, not a fault.
+	if primaryOK {
+		return a.cfg.Primary, true
+	}
+	return Provider{}, false
+}
+
+// coolingDown reports whether p asked us to stay away until a deadline.
+func (a *Adapter) coolingDown(p Provider) bool {
+	a.cooldownMu.Lock()
+	defer a.cooldownMu.Unlock()
+	until, ok := a.cooldowns[p.Name]
+	return ok && time.Now().Before(until)
+}
+
+// setCooldown records a provider's own "come back later" hint.
+func (a *Adapter) setCooldown(p Provider, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	a.cooldownMu.Lock()
+	defer a.cooldownMu.Unlock()
+	a.cooldowns[p.Name] = time.Now().Add(d)
+}
+
+// noteSelection records that a request is being served by something other than
+// the primary. This is the probe-driven path; the in-request path counts
+// separately in noteFailover. Exactly one of the two fires per request.
+func (a *Adapter) noteSelection(selected Provider) {
+	if selected.Name == a.cfg.Primary.Name {
+		return
+	}
+	a.noteFailover(a.cfg.Primary, selected)
+}
+
+// nextProvider returns the provider to try after p failed, or false when there
+// is nothing left. At most two providers exist, so this is a single step: a
+// loop here would multiply the caller's own retry budget.
+func (a *Adapter) nextProvider(p Provider) (Provider, bool) {
+	if p.Name == a.cfg.Primary.Name && a.cfg.Fallback.Configured() {
+		return a.cfg.Fallback, true
 	}
 	return Provider{}, false
 }

@@ -14,7 +14,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // responseBufferLimit bounds how much of a successful response is held in
@@ -117,75 +119,220 @@ func (a *Adapter) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "no provider is healthy", nil)
 		return
 	}
+	a.noteSelection(provider)
 
 	a.attempt(ctx, w, provider, body, req.Model)
 }
 
-// attempt sends one request to one provider and writes the outcome.
-func (a *Adapter) attempt(ctx context.Context, w http.ResponseWriter, p Provider, body []byte, clientModel string) {
+// attemptResult is one provider's answer to one request, before any decision.
+type attemptResult struct {
+	provider Provider
+	// ok marks a 2xx whose body was read inside the attempt. The body is
+	// buffered here rather than returned as a stream because the attempt
+	// context is cancelled when this function returns: reading afterwards
+	// fails with a context error, which surfaces as a bogus 502 on a request
+	// the provider answered correctly.
+	ok       bool
+	header   http.Header
+	body     []byte
+	status   int
+	errBody  []byte
+	retryAft string
+	err      error
+	// failover says whether this outcome justifies trying the next provider.
+	failover bool
+}
+
+// attempt serves the request, failing over at most once.
+//
+// The body is a byte slice, not a stream: the same bytes must reach the second
+// provider. Forwarding r.Body directly would leave the second attempt with
+// nothing to send, which surfaces as the fallback answering 400 while the
+// caller is told the fallback is broken.
+func (a *Adapter) attempt(ctx context.Context, w http.ResponseWriter, first Provider, body []byte, clientModel string) {
+	results := make([]attemptResult, 0, 2)
+
+	p := first
+	for {
+		r := a.tryProvider(ctx, p, body, clientModel)
+		results = append(results, r)
+		if !r.failover {
+			break
+		}
+		next, ok := a.nextProvider(p)
+		if !ok {
+			break
+		}
+		log.Printf("adapter: provider %s returned %d, failing over to %s", p.Name, r.status, next.Name)
+		a.noteFailover(p, next)
+		p = next
+	}
+
+	// A successful attempt at the end of the chain is the common case and the
+	// one that must be fastest.
+	if last := results[len(results)-1]; last.ok {
+		a.noteRequest(last.provider, last.status)
+		a.passThrough(w, last, clientModel)
+		return
+	}
+
+	a.writeAllFailed(w, results)
+}
+
+// tryProvider performs one provider call and classifies the outcome.
+func (a *Adapter) tryProvider(ctx context.Context, p Provider, body []byte, clientModel string) attemptResult {
 	attemptCtx, cancel := context.WithTimeout(ctx, a.cfg.AttemptTimeout)
 	defer cancel()
 
 	resp, err := a.forward(attemptCtx, p, body, clientModel)
 	if err != nil {
-		a.noteRequest(p, http.StatusBadGateway)
 		log.Printf("adapter: provider %s transport error: %v", p.Name, err)
-		failures := []providerFailure{{Name: p.Name, Status: http.StatusBadGateway, Error: "transport error"}}
-		writeError(w, http.StatusBadGateway, "provider unavailable", failures)
-		return
-	}
-	defer resp.Body.Close()
-
-	// A non-2xx is buffered: it is small, and its status and any Retry-After
-	// are what the caller and the pacer need.
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		a.noteRequest(p, resp.StatusCode)
-		log.Printf("adapter: provider %s returned %d", p.Name, resp.StatusCode)
-
-		if resp.StatusCode == http.StatusTooManyRequests {
-			// Preserve the one machine-readable quota hint the provider gives.
-			if ra := resp.Header.Get("Retry-After"); ra != "" {
-				w.Header().Set("Retry-After", ra)
-			}
-			writeError(w, http.StatusTooManyRequests, "provider rate limited", nil)
-			return
+		a.noteRequest(p, http.StatusBadGateway)
+		return attemptResult{
+			provider: p,
+			status:   http.StatusBadGateway,
+			err:      err,
+			failover: true,
 		}
-		failures := []providerFailure{{
-			Name:   p.Name,
-			Status: resp.StatusCode,
-			Error:  strings.TrimSpace(string(errBody)),
-		}}
-		writeError(w, resp.StatusCode, "provider rejected the request", failures)
-		return
 	}
 
-	// Success: restore the model name the caller asked for, then send.
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// Read inside the attempt: the context is cancelled on return.
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, responseBufferLimit+1))
+		resp.Body.Close()
+		if readErr != nil {
+			log.Printf("adapter: provider %s response unreadable: %v", p.Name, readErr)
+			a.noteRequest(p, http.StatusBadGateway)
+			return attemptResult{provider: p, status: http.StatusBadGateway, err: readErr, failover: true}
+		}
+		a.markHealthy(p)
+		return attemptResult{
+			provider: p,
+			ok:       true,
+			header:   resp.Header.Clone(),
+			body:     body,
+			status:   resp.StatusCode,
+		}
+	}
+
+	// Error bodies are small and are consumed here: the decision to fail over
+	// needs the status, and a composed failure needs the text.
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+
+	retryAfter := resp.Header.Get("Retry-After")
+	if d, ok := parseRetryAfter(retryAfter); ok {
+		a.setCooldown(p, d)
+	}
+	log.Printf("adapter: provider %s returned %d", p.Name, resp.StatusCode)
 	a.noteRequest(p, resp.StatusCode)
-	a.passThrough(w, resp, clientModel)
+	if resp.StatusCode == http.StatusUnauthorized ||
+		resp.StatusCode == http.StatusTooManyRequests ||
+		resp.StatusCode >= 500 {
+		a.markUnhealthy(p)
+	}
+
+	return attemptResult{
+		provider: p,
+		status:   resp.StatusCode,
+		errBody:  errBody,
+		retryAft: retryAfter,
+		// 401 (credential), 429 (quota) and 5xx (outage) are worth trying
+		// elsewhere. Any other 4xx is the caller's malformed request and
+		// would fail identically, so it is returned without a second attempt.
+		failover: resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode >= 500,
+	}
 }
 
-// passThrough copies a successful provider response to the caller, restoring
-// the client's model name when the body is small enough to rewrite.
-func (a *Adapter) passThrough(w http.ResponseWriter, resp *http.Response, clientModel string) {
-	buf, err := io.ReadAll(io.LimitReader(resp.Body, responseBufferLimit+1))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "could not read provider response", nil)
-		return
-	}
-	if len(buf) > responseBufferLimit {
-		// Too large to rewrite: forward as-is rather than buffering more.
-		copyHeaders(w, resp)
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(buf)
-		return
+// writeAllFailed reports every provider's reason.
+//
+// The status is not flattened to a blanket 502. If every provider said 429 the
+// caller gets 429 with the shortest Retry-After, because pacing depends on that
+// signal; if they failed the same way that status is the most informative; only
+// a mixture becomes 502.
+func (a *Adapter) writeAllFailed(w http.ResponseWriter, results []attemptResult) {
+	failures := make([]providerFailure, 0, len(results))
+	allSame := true
+	all429 := true
+	var shortest string
+	for i, r := range results {
+		detail := strings.TrimSpace(string(r.errBody))
+		if r.err != nil {
+			detail = "transport error"
+		}
+		failures = append(failures, providerFailure{Name: r.provider.Name, Status: r.status, Error: detail})
+		if i > 0 && r.status != results[0].status {
+			allSame = false
+		}
+		if r.status != http.StatusTooManyRequests {
+			all429 = false
+		} else if shortest == "" || retryAfterLess(r.retryAft, shortest) {
+			shortest = r.retryAft
+		}
 	}
 
-	rewritten := rewriteModel(buf, clientModel)
-	copyHeaders(w, resp)
+	if all429 {
+		if shortest != "" {
+			w.Header().Set("Retry-After", shortest)
+		}
+		writeError(w, http.StatusTooManyRequests, "all providers rate limited", failures)
+		return
+	}
+	if allSame {
+		writeError(w, results[0].status, "provider rejected the request", failures)
+		return
+	}
+	writeError(w, http.StatusBadGateway, "all providers failed", failures)
+}
+
+// noteFailover records a provider switch.
+func (a *Adapter) noteFailover(from, to Provider) {
+	a.counters.mu.Lock()
+	defer a.counters.mu.Unlock()
+	a.counters.failovers++
+	a.counters.failoverPairs[from.Name+"->"+to.Name]++
+}
+
+// parseRetryAfter accepts the delta-seconds form. An HTTP-date form is ignored
+// rather than misparsed; the provider's next 429 will carry the hint again.
+func parseRetryAfter(v string) (time.Duration, bool) {
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return time.Duration(n) * time.Second, true
+}
+
+// retryAfterLess reports whether a should be preferred over b as the shortest
+// wait. An empty or unparseable value loses to a concrete one.
+func retryAfterLess(a, b string) bool {
+	da, oka := parseRetryAfter(a)
+	db, okb := parseRetryAfter(b)
+	if !oka {
+		return false
+	}
+	if !okb {
+		return true
+	}
+	return da < db
+}
+
+// passThrough writes a successful provider response to the caller, restoring
+// the client's model name.
+func (a *Adapter) passThrough(w http.ResponseWriter, r attemptResult, clientModel string) {
+	body := r.body
+	if len(body) <= responseBufferLimit {
+		body = rewriteModel(body, clientModel)
+	}
+	copyHeaderMap(w, r.header)
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(rewritten)
+	w.WriteHeader(r.status)
+	_, _ = w.Write(body)
 }
 
 // rewriteModel replaces the response's model field with the caller's name.
@@ -291,10 +438,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(body)
 }
 
-// copyHeaders copies provider headers the caller may care about, skipping the
-// ones the adapter owns.
-func copyHeaders(w http.ResponseWriter, resp *http.Response) {
-	for k, vs := range resp.Header {
+// copyHeaderMap copies provider headers the caller may care about, skipping
+// the ones the adapter owns.
+func copyHeaderMap(w http.ResponseWriter, header http.Header) {
+	for k, vs := range header {
 		switch http.CanonicalHeaderKey(k) {
 		case "Content-Length", "Content-Type", "Connection", "Transfer-Encoding":
 			continue
