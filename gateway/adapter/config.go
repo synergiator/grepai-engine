@@ -55,6 +55,12 @@ type Config struct {
 	OverallTimeout time.Duration
 	ProbeTTL       time.Duration
 	MaxBody        int64
+
+	// Pacer is per-provider pacing. It always exists; a provider that should
+	// not be throttled is one band covering the whole week at its ceiling,
+	// rather than a special case that skips scheduling.
+	Pacer    PacerConfig
+	PacerTZ  string
 }
 
 // LoadConfig reads the adapter contract from the environment. getenv is
@@ -116,7 +122,40 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	cfg.MaxBody = n
 
+	// Pacing. The config file is the contract because a schedule is too
+	// structured for environment variables: it carries days, windows, a
+	// per-band ceiling and a target. A file also means SIGHUP can replace it
+	// without a container recreate.
+	cfg.PacerTZ = firstNonEmpty(getenv("ADAPTER_PACER_TZ"), "Europe/Berlin")
+	if path := getenv("ADAPTER_PACER_FILE"); path != "" {
+		fileCfg, found, err := LoadPacerFile(path)
+		if err != nil {
+			return Config{}, err
+		}
+		if found {
+			if err := fileCfg.Validate(); err != nil {
+				return Config{}, fmt.Errorf("%s: %w", path, err)
+			}
+			cfg.Pacer = fileCfg
+		}
+	}
+	if cfg.Pacer.Mode == "" {
+		// No file, or a file that does not set a mode: an unconfigured pacer
+		// is OFF, because an always-on limiter silently taxes every index run
+		// and is indistinguishable from a slow provider.
+		cfg.Pacer = PacerConfig{Mode: PaceOff}
+	}
+
 	return cfg, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // loadProvider reads one provider's four settings. prefix is the uppercase

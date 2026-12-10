@@ -181,6 +181,17 @@ func (a *Adapter) attempt(ctx context.Context, w http.ResponseWriter, first Prov
 
 // tryProvider performs one provider call and classifies the outcome.
 func (a *Adapter) tryProvider(ctx context.Context, p Provider, body []byte, clientModel string) attemptResult {
+	// Admission happens before the attempt clock starts, not inside it. A
+	// request held behind the pacer must not spend the caller's budget while it
+	// waits, and must not consume the attempt timeout it will need to run.
+	if err := a.pacer.Wait(ctx); err != nil {
+		return attemptResult{
+			provider: p,
+			status:   http.StatusServiceUnavailable,
+			err:      err,
+		}
+	}
+
 	attemptCtx, cancel := context.WithTimeout(ctx, a.cfg.AttemptTimeout)
 	defer cancel()
 
@@ -223,6 +234,15 @@ func (a *Adapter) tryProvider(ctx context.Context, p Provider, body []byte, clie
 	retryAfter := resp.Header.Get("Retry-After")
 	if d, ok := parseRetryAfter(retryAfter); ok {
 		a.setCooldown(p, d)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// The provider's own signal is the only trustworthy statement about
+		// its ceiling. Halving on it is what makes a wrong declared rpm safe.
+		var d time.Duration
+		if v, ok := parseRetryAfter(retryAfter); ok {
+			d = v
+		}
+		a.pacer.NoteRateLimited(d)
 	}
 	log.Printf("adapter: provider %s returned %d", p.Name, resp.StatusCode)
 	a.noteRequest(p, resp.StatusCode)

@@ -2,7 +2,8 @@ FROM golang:1.25-bookworm AS gateway-build
 WORKDIR /src
 COPY gateway/ ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/grepai-gateway . \
- && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/grepai-adapter ./adapter/cmd
+ && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/grepai-adapter ./adapter/cmd \
+ && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/grepai-indexer ./indexer/cmd
 
 # Ollama provides its runtime libraries as well as the binary.
 FROM ollama/ollama:0.12.9
@@ -18,6 +19,7 @@ RUN set -eu; case "$TARGETARCH" in \
   tar -xzf /tmp/grepai.tar.gz -C /usr/local/bin grepai; rm /tmp/grepai.tar.gz
 COPY --from=gateway-build /out/grepai-gateway /usr/local/bin/grepai-gateway
 COPY --from=gateway-build /out/grepai-adapter /usr/local/bin/grepai-adapter
+COPY --from=gateway-build /out/grepai-indexer /usr/local/bin/grepai-indexer
 COPY supervisord.conf /etc/supervisor/conf.d/grepai-engine.conf
 ENV OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS=/var/lib/ollama
 ENTRYPOINT ["/usr/bin/supervisord", "-n", "-c", "/etc/supervisor/conf.d/grepai-engine.conf"]

@@ -5,6 +5,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +23,10 @@ type Adapter struct {
 	// caller miss and probe, which passes -race and defeats the cache.
 	probeMu sync.Mutex
 	probes  map[string]probeResult
+
+	// pacer decides WHEN a request may start. It never rewrites a payload and
+	// never changes WHICH provider serves.
+	pacer *Pacer
 
 	// cooldownMu guards cooldowns, the per-provider "come back later"
 	// deadlines set from a 429's Retry-After. Separate from probeMu so a
@@ -73,9 +78,14 @@ func newWithClient(cfg Config, client *http.Client) (*Adapter, error) {
 	if cfg.Primary.BaseURL == nil {
 		return nil, errors.New("adapter: primary provider is not configured")
 	}
+	pacer, err := NewPacer(cfg.Pacer, cfg.PacerTZ)
+	if err != nil {
+		return nil, fmt.Errorf("adapter: pacer timezone %q: %w", cfg.PacerTZ, err)
+	}
 	return &Adapter{
 		cfg:      cfg,
 		client:   client,
+		pacer:    pacer,
 		probes:    make(map[string]probeResult),
 		cooldowns: make(map[string]time.Time),
 		counters:  newCounters(),

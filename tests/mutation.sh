@@ -59,7 +59,8 @@ new="""	a.probeMu.Lock()
 	a.probeMu.Unlock()
 
 	healthy := a.probe(ctx, p)
-	a.probeMu.Lock()"""
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()"""
 assert old in t, "probe lock shape not found"
 open(p,"w").write(t.replace(old,new))
 ' TestConcurrentColdProbeIsSingleFlight "probe performed outside the cache lock"

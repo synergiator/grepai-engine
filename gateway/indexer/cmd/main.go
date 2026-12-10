@@ -1,0 +1,181 @@
+// Command grepai-indexer keeps a grepai Qdrant workspace in step with the
+// repositories on disk, and answers the two questions an operator asks about
+// the index: what is in it, and how do I put something in it.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/synergiator/grepai-engine/gateway/indexer"
+)
+
+func main() {
+	log.SetFlags(log.LstdFlags)
+
+	cfg, err := indexer.LoadConfig(os.Getenv)
+	if err != nil {
+		// Fail closed: an indexer that cannot index would report success for
+		// every reconcile while changing nothing.
+		log.Fatalf("indexer: %v", err)
+	}
+
+	ix, err := indexer.New(cfg)
+	if err != nil {
+		log.Fatalf("indexer: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	trigger := make(chan struct{}, 1)
+	var watcher *indexer.Watcher
+	if cfg.WatchRoots {
+		// Only auto roots are watched. A request-mode root admits nothing by
+		// appearing, so an event there can only cause a reconcile that finds
+		// no change; watching it costs tens of thousands of inotify watches
+		// against a 65536 kernel limit, which starves the root that matters.
+		// Measured 2026-12-09: both roots need 84k watches, /proj/repos alone
+		// needs 45k, and the surplus made 36,536 directories unwatchable.
+		roots := make([]string, 0, len(cfg.Roots))
+		for _, r := range cfg.Roots {
+			if r.Mode == indexer.ModeAuto {
+				roots = append(roots, r.Path)
+			}
+		}
+		watcher, err = indexer.NewWatcher(roots, cfg.ExcludeDirs)
+		if err != nil {
+			// The fast path is optional: the periodic reconcile still works,
+			// so a kernel without inotify must not stop the service.
+			log.Printf("indexer: filesystem watching unavailable, relying on the %s reconcile: %v",
+				cfg.ReconcileInterval, err)
+			watcher = nil
+		} else {
+			defer watcher.Close()
+			go watcher.Loop(ctx.Done())
+			go func() {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-watcher.Events():
+						select {
+						case trigger <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}()
+		}
+	}
+
+	go serve(cfg, ix, ctx)
+
+	log.Printf("indexer: workspace=%q roots=%v reconcile=%s debounce=%s vector_size=%d",
+		cfg.Workspace, cfg.Roots, cfg.ReconcileInterval, cfg.Debounce, cfg.VectorSize)
+
+	ix.Run(ctx, trigger)
+	log.Printf("indexer: stopped")
+}
+
+// serve exposes status and the on-request admission endpoint.
+//
+// These are for a human or a script on the same machine, never a public
+// surface, so the listener is loopback-only by construction.
+func serve(cfg indexer.Config, ix *indexer.Indexer, ctx context.Context) {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		s := ix.Status()
+		type rootsJSON struct {
+			Path string `json:"path"`
+			Mode string `json:"mode"`
+		}
+		out := map[string]any{
+			"workspace":   s.Workspace,
+			"projects":    len(s.Projects),
+			"vector_size": s.VectorSize,
+			"interval":    s.Interval.String(),
+			"indexing":    s.Indexing,
+			"queue_depth": s.QueueDepth,
+		}
+		if s.Current != "" {
+			out["current"] = s.Current
+		}
+		var roots []rootsJSON
+		for _, rt := range s.Roots {
+			roots = append(roots, rootsJSON{Path: rt.Path, Mode: string(rt.Mode)})
+		}
+		out["roots"] = roots
+		if !s.LastRun.IsZero() {
+			out["last_run"] = s.LastRun.UTC().Format(time.RFC3339)
+		}
+		if s.LastError != "" {
+			out["last_error"] = s.LastError
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
+	mux.HandleFunc("/projects", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"projects": ix.Status().Projects})
+	})
+
+	// POST /request?path=/proj/on-demand/foo admits a repository under a request-mode
+	// root. The path must already exist and be under a configured root: an
+	// allowlist entry for a path nothing will ever discover is a silent no-op.
+	mux.HandleFunc("/request", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+			return
+		}
+		path := strings.TrimSpace(r.URL.Query().Get("path"))
+		if path == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path is required"})
+			return
+		}
+		if _, err := os.Stat(path); err != nil {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]string{"error": fmt.Sprintf("path does not exist: %v", err)})
+			return
+		}
+		eligible, err := ix.Admit(path)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if !eligible {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]string{"error": "path is not under a configured root"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"admitted": path,
+			"note":     "indexed on the next reconcile",
+		})
+	})
+
+	srv := &http.Server{Addr: "127.0.0.1:11437", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("indexer: status server: %v", err)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}

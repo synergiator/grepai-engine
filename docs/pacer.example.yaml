@@ -1,0 +1,41 @@
+# Example pacer schedule. Copy it outside the repository and point
+# ADAPTER_PACER_FILE at the copy: real ceilings are operational knowledge and
+# do not belong in this repository.
+#
+# Validation is fail-closed. A schedule that does not tile the week exactly is
+# a startup refusal, not a silent fallback:
+#   - overlap: two bands claim the same minute, so the admitted rate would
+#     depend on selection order
+#   - gap: some hours run unthrottled by accident, which is the condition a
+#     ceiling exists to prevent
+mode: on            # on | observe | off
+fail_open: false    # pacer unhealthy => refuse provider calls (quota safety)
+
+bands:
+  # A repeating daily window on each listed day.
+  - name: business
+    days: [mon, tue, wed, thu, fri]
+    start: "07:00"
+    end: "17:00"
+    rpm: 10
+    target: 0.9      # effective ceiling = floor(rpm * target) = 9
+
+  # Wraps midnight. Use mon..thu for a weekday night: mon..fri would
+  # double-claim Friday evening with the weekend band below, and the validator
+  # refuses that overlap.
+  - name: weeknight
+    days: [mon, tue, wed, thu]
+    start: "17:00"
+    end: "07:00"
+    rpm: 40
+    target: 0.9
+
+  # ONE continuous window. Friday 17:00 -> Monday 07:00 is 62 hours and cannot
+  # be expressed as a day list with a daily window.
+  - name: weekend
+    start_day: fri
+    end_day: mon
+    start: "17:00"
+    end: "07:00"
+    rpm: 40
+    target: 0.9

@@ -1,8 +1,30 @@
 services:
+  # Qdrant holds the vectors. grepai's workspace mode requires PostgreSQL or
+  # Qdrant; gob is file-based and cannot span projects. Qdrant is chosen for
+  # having no schema to maintain and for being the natural fit for vectors.
+  qdrant:
+    image: ${QDRANT_IMAGE:-qdrant/qdrant:latest}
+    container_name: ${QDRANT_CONTAINER:-grepai-qdrant}
+    volumes:
+      - qdrant-storage:/qdrant/storage
+    restart: unless-stopped
+    # Deliberately not published on the host: only the engine talks to it, and
+    # an exposed vector store is an unnecessary surface.
+    healthcheck:
+      # Qdrant's image has no curl; this is the check its own docs use.
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
   engine:
     image: ${GREPAI_IMAGE:-grepai-engine:local}
     build: .
     container_name: ${GREPAI_CONTAINER:-grepai-engine}
+    depends_on:
+      qdrant:
+        condition: service_healthy
     environment:
       GATEWAY_RPM: ${GATEWAY_RPM:-60}
       # Concurrency does not raise throughput on CPU: Ollama serialises
@@ -32,11 +54,55 @@ services:
       ADAPTER_FALLBACK_KEY: ${ADAPTER_FALLBACK_KEY:-}
       ADAPTER_FALLBACK_AUTH: ${ADAPTER_FALLBACK_AUTH:-true}
       ADAPTER_OVERALL_TIMEOUT: ${ADAPTER_OVERALL_TIMEOUT:-55s}
+      # Pacing. The band schedule lives in a file OUTSIDE the repository
+      # because it is operational knowledge; see docs/pacer.example.yaml for
+      # the schema. An unset or missing file means pacing is OFF, so a
+      # deployment that forgets it behaves as before rather than silently
+      # halving throughput.
+      ADAPTER_PACER_FILE: ${ADAPTER_PACER_FILE:-}
+      ADAPTER_PACER_TZ: ${ADAPTER_PACER_TZ:-Europe/Berlin}
+
+      # grepai resolves its workspace registry from $HOME. The default HOME is
+      # /tmp, and the registry is the only record of which projects exist, so a
+      # /tmp registry is silently ERASED on every container recreate. HOME is
+      # pointed at the bind-mounted workspace, which persists across recreates
+      # and survives a `docker compose down`.
+      HOME: ${GREPAI_HOME:-/proj}
+
+      # Index lifecycle. Roots carry their own policy: `auto` admits every
+      # repository found, `request` admits only those asked for via the
+      # indexer's /request endpoint. The split is the operator's: /proj/repos
+      # is indexed by default, /proj/on-demand on request.
+      INDEXER_ROOTS: ${INDEXER_ROOTS:-/proj/repos:auto}
+      INDEXER_WORKSPACE: ${INDEXER_WORKSPACE:-code}
+      INDEXER_QDRANT_ENDPOINT: ${INDEXER_QDRANT_ENDPOINT:-http://qdrant}
+      INDEXER_QDRANT_PORT: ${INDEXER_QDRANT_PORT:-6334}
+      # The model produces 1024-dimensional vectors. grepai would create the
+      # collection at 1536 and every write would fail with a dimension error,
+      # so the indexer creates it at the real width first.
+      INDEXER_VECTOR_SIZE: ${INDEXER_VECTOR_SIZE:-1024}
+      # The embedder grepai is told to use for the workspace. It points at the
+      # in-container adapter, so the registry carries a placeholder key and the
+      # real credentials stay in the adapter's environment. Without this a
+      # fresh registry fails with "unknown embedding provider" and indexes
+      # nothing while the service reports healthy.
+      INDEXER_EMBEDDER_PROVIDER: ${INDEXER_EMBEDDER_PROVIDER:-openai}
+      INDEXER_EMBEDDER_MODEL: ${INDEXER_EMBEDDER_MODEL:-BAAI/bge-m3}
+      INDEXER_EMBEDDER_ENDPOINT: ${INDEXER_EMBEDDER_ENDPOINT:-http://127.0.0.1:11436/v1}
+      INDEXER_EMBEDDER_API_KEY: ${INDEXER_EMBEDDER_API_KEY:-placeholder-adapter-key}
+      # Safety net for anything the event path cannot see: an on-request
+      # repository, a missed inotify event, a tree that grew while the engine
+      # was down.
+      INDEXER_RECONCILE_INTERVAL: ${INDEXER_RECONCILE_INTERVAL:-120s}
+      INDEXER_DEBOUNCE: ${INDEXER_DEBOUNCE:-3s}
+      INDEXER_WATCH_ROOTS: ${INDEXER_WATCH_ROOTS:-true}
     volumes:
       - type: bind
         source: ${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE to an existing absolute directory}
         target: ${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE to an existing absolute directory}
       - ollama-models:/var/lib/ollama
     restart: unless-stopped
+
 volumes:
   ollama-models:
+  qdrant-storage:

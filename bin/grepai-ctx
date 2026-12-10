@@ -57,8 +57,224 @@ done
 [[ $# -ge 1 ]] || { usage; exit 2; }
 query="$*"
 
+# A refresh is only cheap when an index already exists. Measured 2026-12-09 in a
+# 142 MB checkout with no index: 14 of 7858 chunks in 120 seconds against
+# CPU-bound Ollama, so a first index is hours of work. Refreshing unconditionally
+# meant the caller sat with no output until its own timeout killed it, which
+# reports "the tool hangs" when the real situation is "this checkout has never
+# been indexed, and building that index is a decision nobody was asked to make".
+#
+# So the state is resolved first, and only the cheap case proceeds automatically.
+refresh_budget="${GREPAI_CTX_REFRESH_TIMEOUT:-30}"
+container="${GREPAI_CONTAINER:-grepai-engine}"
+state_bin="$(dirname "$grepai")/grepai-state"
+
+# grepai-state prints its verdict AND exits non-zero for anything that is not
+# ready-to-search. `|| echo unknown` therefore produced two lines ("busy" plus
+# "unknown"), matched no case branch, and fell through to a full index run -
+# the exact failure this check exists to prevent. Take the first line and use
+# the exit status only for the fail-safe.
+state="unknown"
+if [[ -x "$state_bin" ]]; then
+  state_out="$("$state_bin" "$(pwd)" 2>/dev/null)" || true
+  first="$(printf '%s\n' "$state_out" | head -1)"
+  if [[ -n "$first" ]]; then
+    state="$first"
+  fi
+fi
+
+# One renderer for both scopes, so the workspace and per-project paths report
+# scores, margins and the low-confidence warning identically. Three arguments:
+# threshold, a provenance line, and the query. JSON on stdin.
+render() {
+  python3 -c '
+import json, sys
+threshold = float(sys.argv[1]); scope = sys.argv[2]; query = sys.argv[3]
+raw = sys.stdin.read()
+try:
+    rows = json.loads(raw)
+except Exception:
+    print("grepai-ctx: could not parse search output", file=sys.stderr)
+    print(raw[:400], file=sys.stderr); raise SystemExit(1)
+if not isinstance(rows, list):
+    if isinstance(rows, dict) and rows.get("error"):
+        # grepai search --json exits 0 while printing an error object, where the
+        # plain form exits 1 on stderr. Branching on the exit status alone would
+        # report a dead embedder as an empty corpus - the exact misreading this
+        # wrapper exists to prevent - so read the payload.
+        print("grepai-ctx: search failed", file=sys.stderr)
+        print(str(rows["error"]), file=sys.stderr); raise SystemExit(5)
+    rows = rows.get("results", [])
+
+print(f"query: {query}")
+print(f"scope: {scope}")
+print()
+if not rows:
+    print("no results")
+    raise SystemExit(0)
+
+scores = [float(r.get("score", 0.0)) for r in rows]
+top = scores[0]
+second = scores[1] if len(scores) > 1 else None
+margin = top - second if second is not None else None
+
+if top < threshold:
+    print(f"NO CONFIDENT MATCH: best score {top:.4f} is below {threshold:.2f}.")
+    print("Nothing here is likely about this. Results listed anyway because a")
+    print("vector search always returns k of them, relevant or not.")
+else:
+    print(f"matched: best score {top:.4f} (threshold {threshold:.2f})")
+    if margin is not None:
+        print(f"  runner-up {second:.4f}, margin {margin:.4f}"
+              + ("  <- narrow: the top hit is NOT distinguished from its"
+                 "\n     neighbours; read the top few rather than only the first." if margin < 0.02 else ""))
+print()
+for i, r in enumerate(rows, 1):
+    path = r.get("file_path") or r.get("path") or "?"
+    start = r.get("start_line"); end = r.get("end_line")
+    loc = path if start is None else f"{path}:{start}-{end}"
+    print(f"{i:>2}. {scores[i-1]:.4f}  {loc}")
+print()
+print("Scores rank similarity to the question, not correctness. Read the code.")
+print("For exact strings, identifiers or error messages use rg, not this.")
+' "$1" "$2" "$3"
+}
+
+# How many chunks does the workspace hold for one project? Needed because a
+# sparse index reads as "nothing here": measured 2026-12-09, example-project had 18
+# chunks while the backfill was still in an alphabetical block far from it, and a
+# search over those 18 returned "no results" - a truthful answer to a question
+# the user did not ask. Reporting the count turns that into the real message.
+workspace_chunks() {
+  local project="$1"
+  docker exec "$container" curl -s -X POST \
+    http://qdrant:6333/collections/workspace_code/points/count \
+    -H 'Content-Type: application/json' \
+    -d "{\"exact\":true,\"filter\":{\"must\":[{\"key\":\"file_path\",\"match\":{\"text\":\"code/${project}/\"}}]}}" \
+    2>/dev/null | sed -n 's/.*"count":\([0-9]*\).*/\1/p'
+}
+
+search_workspace() {
+  # Scope to this checkout. An unscoped workspace search answers with sibling
+  # projects at the top scores - measured: a question about example-project returned
+  # an unrelated frontend file - which is the wrong scope for "where in
+  # THIS codebase". Fall back to unscoped only when the name is unknown, and say
+  # so, because an unscoped answer is weaker evidence.
+  local project scope chunks=""
+  project="$("$state_bin" --project-name "$(pwd)" 2>/dev/null || true)"
+  if [[ -n "$project" ]]; then
+    chunks="$(workspace_chunks "$project" || true)"
+    if [[ -n "$chunks" ]]; then
+      scope="shared workspace index, project '${project}' (${chunks} chunks indexed)"
+    else
+      scope="shared workspace index, project '${project}'"
+    fi
+    if ! results="$(docker exec "$container" env HOME=/proj grepai search \
+        --workspace code --project "$project" --json -n "$limit" "$query" 2>&1)"; then
+      echo "grepai-ctx: workspace search failed (this checkout is in the shared index)" >&2
+      printf '%s\n' "$results" | tail -5 >&2
+      exit 1
+    fi
+  else
+    scope="shared workspace index, ALL projects (could not resolve this checkout's name)"
+    if ! results="$(docker exec "$container" env HOME=/proj grepai search \
+        --workspace code --json -n "$limit" "$query" 2>&1)"; then
+      echo "grepai-ctx: workspace search failed (this checkout is in the shared index)" >&2
+      printf '%s\n' "$results" | tail -5 >&2
+      exit 1
+    fi
+  fi
+  printf '%s' "$results" | render "$threshold" "$scope" "$query"
+  # Below a few hundred chunks a project is almost certainly still mid-backfill
+  # rather than genuinely small, so say so instead of letting "no results" stand.
+  if [[ -n "$chunks" ]] && (( chunks < 200 )); then
+    echo
+    echo "caveat: only ${chunks} chunks are indexed for this project, so this" >&2
+    echo "  answer is drawn from a partial index. The backfill may not have" >&2
+    echo "  reached it yet; 'grepai-ws status' shows progress." >&2
+    echo "  Treat an absent match here as 'not indexed yet', not 'not present'." >&2
+  fi
+}
+
+case "$state" in
+  workspace)
+    # Covered by the shared multi-repository index and safe to read while a
+    # backfill runs, because search does not write.
+    search_workspace
+    exit $?
+    ;;
+  busy)
+    echo "grepai-ctx: this checkout is being indexed right now, and it has no" >&2
+    echo "  entry in the shared workspace index to fall back to." >&2
+    echo "  grepai-ws status   check progress" >&2
+    exit 6
+    ;;
+  admitted)
+    cat >&2 <<EOF
+grepai-ctx: this checkout is queued for indexing, not indexed yet.
+
+  path  $(pwd)
+
+It was admitted on request, so no action is needed - the workspace backfill
+will pick it up. Searching now would answer from an empty index and look like
+"nothing here", so no search was run.
+
+  grepai-ws status     see backfill progress
+  grepai-ws state .    re-check this checkout
+EOF
+    exit 9
+    ;;
+  unindexed|missing)
+    files="$(find . -type f -not -path "./.git/*" 2>/dev/null | wc -l | tr -d " ")"
+    cat >&2 <<EOF
+grepai-ctx: this checkout has no grepai index.
+
+  path   $(pwd)
+  files  ${files} (excluding .git)
+
+Indexing it is a real cost, not a refresh: measured 2026-12-09, CPU-bound
+Ollama manages about 0.1 chunk per second, so a few thousand files is hours of
+work. This command will not start that silently.
+
+  grepai-ws ensure "$(pwd)"
+                                     admit it to the shared workspace index if it
+                                     is under a request root, or report that the
+                                     backfill will cover it under an auto root
+  grepai init && grepai index        build a private per-project index (separate
+                                     from the workspace, duplicates its content)
+
+Run 'grepai-ws status' to see backfill progress, or 'grepai-ws has PATH' to
+check whether it is already covered by the workspace index.
+EOF
+    exit 7
+    ;;
+  project) ;;
+  *)
+    echo "grepai-ctx: could not determine the index state; refusing to guess" >&2
+    exit 3
+    ;;
+esac
+
 start_ns="$(date +%s%N)"
-if ! index_out="$("$grepai" index 2>&1)"; then
+rc=0
+index_out="$(timeout "$refresh_budget" "$grepai" index 2>&1)" || rc=$?
+if [[ $rc -ne 0 ]]; then
+  # `if ! cmd; then rc=$?` would capture the NEGATED status, so the 124 branch
+  # below could never fire and every timeout was reported as a generic failure.
+  # Capture the real status first, then branch.
+  if [[ $rc -eq 124 ]]; then
+    cat >&2 <<EOF
+grepai-ctx: the index refresh exceeded ${refresh_budget}s, so the search was not run.
+
+A refresh over an existing index is normally under a second, so this means the
+index is far larger than expected or the embedder is unreachable. Refusing to
+search keeps a stale index from being quoted as current.
+
+  GREPAI_CTX_REFRESH_TIMEOUT=300 grepai-ctx ...   allow a longer refresh
+  grepai-ws status                                check backfill and embedder health
+EOF
+    exit 8
+  fi
   # Searching now would serve the very stale index this wrapper exists to
   # prevent, so fail instead of degrading quietly.
   echo "grepai-ctx: index refresh failed, refusing to search a possibly stale index" >&2
@@ -76,61 +292,4 @@ if ! results="$("$grepai" search --json -n "$limit" "$query" 2>&1)"; then
   esac
 fi
 
-printf '%s' "$results" | python3 -c '
-import json, sys
-threshold = float(sys.argv[1])
-elapsed = sys.argv[2]
-query = sys.argv[3]
-raw = sys.stdin.read()
-try:
-    rows = json.loads(raw)
-except Exception:
-    print("grepai-ctx: could not parse search output", file=sys.stderr)
-    print(raw[:400], file=sys.stderr)
-    raise SystemExit(1)
-if not isinstance(rows, list):
-    if isinstance(rows, dict) and rows.get("error"):
-        # grepai search --json exits 0 while printing an error object, where
-        # the plain form exits 1 on stderr. Branching on the exit status alone
-        # would report a dead embedder as an empty corpus, which is the exact
-        # misreading this wrapper exists to prevent - so read the payload.
-        print("grepai-ctx: search failed", file=sys.stderr)
-        print(str(rows["error"]), file=sys.stderr)
-        raise SystemExit(5)
-    rows = rows.get("results", [])
-
-if not rows:
-    print(f"no results (refreshed in {elapsed} ms)")
-    raise SystemExit(0)
-
-scores = [float(r.get("score", 0.0)) for r in rows]
-top = scores[0]
-second = scores[1] if len(scores) > 1 else None
-margin = top - second if second is not None else None
-
-print(f"query: {query}")
-print(f"index refreshed in {elapsed} ms - {len(rows)} results")
-print()
-
-if top < threshold:
-    print(f"NO CONFIDENT MATCH: best score {top:.4f} is below {threshold:.2f}.")
-    print("Nothing here is likely about this. Results listed anyway because a")
-    print("vector search always returns k of them, relevant or not.")
-else:
-    print(f"matched: best score {top:.4f} (threshold {threshold:.2f})")
-    if margin is not None:
-        print(f"  runner-up {second:.4f}, margin {margin:.4f}"
-              + ("  <- narrow: the top hit is NOT distinguished from its"
-                 "\n     neighbours; read the top few rather than only the first." if margin < 0.02 else ""))
-print()
-
-for i, r in enumerate(rows, 1):
-    path = r.get("file_path", "?")
-    start = r.get("start_line")
-    end = r.get("end_line")
-    loc = path if start is None else f"{path}:{start}-{end}"
-    print(f"{i:>2}. {scores[i-1]:.4f}  {loc}")
-print()
-print("Scores rank similarity to the question, not correctness. Read the code.")
-print("For exact strings, identifiers or error messages use rg, not this.")
-' "$threshold" "$elapsed_ms" "$query"
+printf '%s' "$results" | render "$threshold" "this project's own index, refreshed in ${elapsed_ms} ms" "$query"
