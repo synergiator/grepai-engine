@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,11 +18,7 @@ type Indexer struct {
 	cfg Config
 	qd  *qdrantClient
 
-	// grepaiBin and grepaiHome describe how to invoke grepai so it sees the
-	// same registry this process writes. grepai resolves its registry from
-	// $HOME, so both must agree or the index run reads a different file.
-	grepaiBin  string
-	grepaiHome string
+	grepaiBin string
 
 	// mu serialises reconciles. Two concurrent runs would race on the
 	// registry and on the same Qdrant collection.
@@ -36,24 +33,19 @@ type Indexer struct {
 	// wants to observe, which reads as a broken service at the worst moment.
 	stateMu sync.Mutex
 
-	// lastIndexed records when each project path was last processed, for the
-	// status surface.
-	lastIndexed map[string]time.Time
-	lastErr     error
-	lastRun     time.Time
-	// indexing reports whether a pass is in progress, so status can say so
-	// instead of appearing stalled.
-	indexing bool
+	lastErr error
+	lastRun time.Time
+	current string
 }
 
 // setRunState records the outcome of a reconcile under stateMu, so a status
 // scrape never blocks on the reconcile itself.
-func (ix *Indexer) setRunState(err error, indexing bool) {
+func (ix *Indexer) setRunState(err error, current string) {
 	ix.stateMu.Lock()
 	defer ix.stateMu.Unlock()
 	ix.lastErr = err
-	ix.indexing = indexing
-	if indexing {
+	ix.current = current
+	if current != "" {
 		return
 	}
 	ix.lastRun = time.Now()
@@ -67,39 +59,33 @@ func New(cfg Config) (*Indexer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("grepai not found in PATH: %w", err)
 	}
-	home := os.Getenv("HOME")
-	if home == "" {
-		return nil, fmt.Errorf("HOME is not set: grepai would read a different registry")
+	if cfg.MaxPassAttempts < 1 {
+		return nil, fmt.Errorf("max pass attempts must be positive")
 	}
 	return &Indexer{
-		cfg:         cfg,
-		qd:          newQdrantClient(cfg.QdrantEndpoint, cfg.QdrantPort),
-		grepaiBin:   bin,
-		grepaiHome:  home,
-		lastIndexed: map[string]time.Time{},
+		cfg:       cfg,
+		qd:        newQdrantClient(cfg.QdrantEndpoint, cfg.QdrantPort),
+		grepaiBin: bin,
 	}, nil
 }
 
 // ReconcileResult describes what one reconcile changed.
 type ReconcileResult struct {
-	Discovered int
-	Admitted   int
-	Added      []string
-	Removed    []string
-	Indexed    bool
+	Discovered  int
+	Admitted    int
+	Added       []string
+	Removed     []string
+	Indexed     bool
+	QueueDepth  int
+	PassIndexed string
+	PassFailed  string
 }
 
-// Reconcile brings the workspace in line with disk.
-//
-// The registry is rewritten only when the project set actually changed, and
-// indexing runs only when the registry changed. That is what makes a
-// high-frequency reconcile cheap: on a quiet tree it costs one directory walk
-// and no embedding work.
-func (ix *Indexer) Reconcile(ctx context.Context) (ReconcileResult, error) {
+// Reconcile updates the search registry and runs at most one pending pass.
+func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr error) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-
-	var res ReconcileResult
+	defer func() { ix.setRunState(runErr, "") }()
 
 	allow, err := readAllowlist(ix.cfg.AllowlistPath)
 	if err != nil {
@@ -128,7 +114,7 @@ func (ix *Indexer) Reconcile(ctx context.Context) (ReconcileResult, error) {
 		Parallelism: ix.cfg.Embedder.Parallelism,
 	}
 
-	changed, err := SetProjects(ix.cfg.RegistryPath, ix.cfg.Workspace, repos, store, embedder)
+	_, err = SetProjects(ix.cfg.RegistryPath, ix.cfg.Workspace, repos, store, embedder)
 	if err != nil {
 		return res, fmt.Errorf("write registry: %w", err)
 	}
@@ -136,58 +122,100 @@ func (ix *Indexer) Reconcile(ctx context.Context) (ReconcileResult, error) {
 	res.Added, res.Removed = diffPaths(before, repos)
 	res.Admitted = len(repos)
 
-	// A pass is needed when the set changed OR the current set has never been
-	// indexed to the end. The second condition is what makes an interrupted
-	// backfill resume: without it the registry is already correct, so every
-	// reconcile reports no change and a half-indexed workspace stays that way
-	// while looking healthy.
-	want := fingerprint(repos)
-	needIndex := changed || completedFingerprint(ix.cfg.StatePath) != want
-	if !needIndex {
-		ix.setRunState(nil, false)
+	indexed, err := readIndexed(ix.cfg.IndexedPath)
+	if err != nil {
+		return res, fmt.Errorf("read pass completion: %w", err)
+	}
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return res, fmt.Errorf("read index queue: %w", err)
+	}
+	admitted := make(map[string]Repo, len(repos))
+	for _, repo := range repos {
+		admitted[repo.Path] = repo
+	}
+	oldDepth := len(queue.Items)
+	queue.Items = slices.DeleteFunc(queue.Items, func(item QueueItem) bool {
+		if _, ok := admitted[item.Path]; ok {
+			return false
+		}
+		log.Printf("indexer: dropping queued %s: repository no longer discovered or admitted", item.Path)
+		return true
+	})
+	queueChanged := len(queue.Items) != oldDepth
+	indexedChanged := false
+	for path := range indexed {
+		if _, ok := admitted[path]; !ok {
+			delete(indexed, path)
+			indexedChanged = true
+		}
+	}
+	if indexedChanged {
+		if err := writeIndexJSON(ix.cfg.IndexedPath, indexed); err != nil {
+			return res, fmt.Errorf("remove stale pass completion: %w", err)
+		}
+	}
+	for _, repo := range repos {
+		if _, ok := indexed[repo.Path]; !ok && queue.enqueue(repo.Path, "discover") {
+			queueChanged = true
+		}
+	}
+	// Persist ranks before starting a pass so a shutdown can't lose pending work.
+	if queueChanged {
+		if err := writeQueue(ix.cfg.QueuePath, queue); err != nil {
+			return res, fmt.Errorf("persist pending index passes: %w", err)
+		}
+	}
+	res.QueueDepth = len(queue.Items)
+	item, ok := queue.head()
+	if !ok {
+		if len(res.Added)+len(res.Removed) > 0 {
+			return res, recordCompletion(ix.cfg.StatePath, fingerprint(repos))
+		}
 		return res, nil
 	}
 
-	// From here the pass may take minutes. Status reports "indexing" rather
-	// than blocking, so an operator can see progress instead of a hung call.
-	ix.setRunState(nil, true)
-
 	// The collection must exist at the right width BEFORE grepai is invoked,
 	// or grepai creates it at 1536 and every write fails.
+	ix.setRunState(nil, item.Path)
 	if err := ix.qd.ensureCollection(collectionNameFor(ix.cfg.Workspace), ix.cfg.VectorSize); err != nil {
-		ix.setRunState(err, false)
 		return res, err
 	}
 
-	if err := ix.runIndex(ctx); err != nil {
-		ix.setRunState(err, false)
-		return res, err
-	}
-	// Only now is the set indexed to the end. Recorded after the pass, so an
-	// interrupted run leaves the previous fingerprint in place and is retried.
-	if err := recordCompletion(ix.cfg.StatePath, want); err != nil {
-		ix.setRunState(err, false)
-		return res, fmt.Errorf("record completion: %w", err)
+	if err := ix.runPass(ctx, admitted[item.Path]); err != nil {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		res.PassFailed = item.Path
+		queue.deferToTail(item.Path, err, ix.cfg.MaxPassAttempts)
+		if writeErr := writeQueue(ix.cfg.QueuePath, queue); writeErr != nil {
+			return res, fmt.Errorf("pass failed (%v); persist its retry: %w", err, writeErr)
+		}
+		return res, fmt.Errorf("index %s: %w", item.Path, err)
 	}
 
-	now := time.Now()
-	ix.stateMu.Lock()
-	for _, r := range repos {
-		ix.lastIndexed[r.Path] = now
+	indexed[item.Path] = time.Now()
+	if err := writeIndexJSON(ix.cfg.IndexedPath, indexed); err != nil {
+		return res, fmt.Errorf("record pass completion: %w", err)
 	}
-	ix.stateMu.Unlock()
-	ix.setRunState(nil, false)
+	if len(queue.Items) == 1 {
+		if err := recordCompletion(ix.cfg.StatePath, fingerprint(repos)); err != nil {
+			return res, fmt.Errorf("record workspace completion: %w", err)
+		}
+	}
+	queue.remove(item.Path)
+	if err := writeQueue(ix.cfg.QueuePath, queue); err != nil {
+		return res, fmt.Errorf("remove completed pass from queue: %w", err)
+	}
+	res.QueueDepth = len(queue.Items)
 	res.Indexed = true
+	res.PassIndexed = item.Path
 	return res, nil
 }
 
-// runIndex invokes grepai to update the workspace index.
-//
-// It runs as a subprocess rather than reimplementing chunking, and it inherits
-// this process's HOME so grepai reads the registry written just above.
-func (ix *Indexer) runIndex(ctx context.Context) error {
+func (ix *Indexer) invokeGrepaiIndex(ctx context.Context, home string) error {
 	cmd := exec.CommandContext(ctx, ix.grepaiBin, "index", "--workspace", ix.cfg.Workspace)
-	cmd.Env = append(os.Environ(), "HOME="+ix.grepaiHome)
+	cmd.Env = append(os.Environ(), "HOME="+home)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -235,6 +263,8 @@ type Status struct {
 	// Indexing is true while a pass is running, so a caller can tell a long
 	// pass from a stalled one.
 	Indexing   bool
+	Current    string
+	QueueDepth int
 	Interval   time.Duration
 	VectorSize int
 }
@@ -245,10 +275,11 @@ func (ix *Indexer) Status() Status {
 	// registry from disk, which is written atomically by the reconcile, so a
 	// concurrent reader sees either the old or the new file and never a torn
 	// one.
-	projs, _ := ProjectsOf(ix.cfg.RegistryPath, ix.cfg.Workspace)
+	projs, registryErr := ProjectsOf(ix.cfg.RegistryPath, ix.cfg.Workspace)
+	queue, queueErr := readQueue(ix.cfg.QueuePath)
 
 	ix.stateMu.Lock()
-	lastRun, lastErr, indexing := ix.lastRun, ix.lastErr, ix.indexing
+	lastRun, lastErr, current := ix.lastRun, ix.lastErr, ix.current
 	ix.stateMu.Unlock()
 
 	s := Status{
@@ -256,12 +287,20 @@ func (ix *Indexer) Status() Status {
 		Roots:      ix.cfg.Roots,
 		Projects:   projs,
 		LastRun:    lastRun,
-		Indexing:   indexing,
+		Indexing:   current != "",
+		Current:    current,
 		Interval:   ix.cfg.ReconcileInterval,
 		VectorSize: ix.cfg.VectorSize,
 	}
 	if lastErr != nil {
 		s.LastError = lastErr.Error()
+	} else if registryErr != nil {
+		s.LastError = registryErr.Error()
+	} else if queueErr != nil {
+		s.LastError = queueErr.Error()
+	}
+	if queue != nil {
+		s.QueueDepth = len(queue.Items)
 	}
 	return s
 }
@@ -292,15 +331,15 @@ func diffPaths(before []string, after []Repo) (added, removed []string) {
 // Run reconciles immediately and then on every trigger, with a periodic
 // safety net so an out-of-band change cannot go unnoticed forever.
 func (ix *Indexer) Run(ctx context.Context, trigger <-chan struct{}) {
-	ix.reconcileAndLog(ctx)
 	ticker := time.NewTicker(ix.cfg.ReconcileInterval)
 	defer ticker.Stop()
 	for {
+		for ctx.Err() == nil && ix.reconcileAndLog(ctx) {
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			ix.reconcileAndLog(ctx)
 		case <-trigger:
 			// Coalesce a burst into one reconcile: a checkout produces
 			// hundreds of events and each reconcile walks the tree.
@@ -313,26 +352,26 @@ func (ix *Indexer) Run(ctx context.Context, trigger <-chan struct{}) {
 				case <-timer.C:
 				}
 			}
-			ix.reconcileAndLog(ctx)
 		}
 	}
 }
 
-func (ix *Indexer) reconcileAndLog(ctx context.Context) {
+func (ix *Indexer) reconcileAndLog(ctx context.Context) bool {
 	res, err := ix.Reconcile(ctx)
 	if err != nil {
 		log.Printf("indexer: reconcile failed: %v", err)
-		return
+		return false
 	}
 	if len(res.Added) == 0 && len(res.Removed) == 0 && !res.Indexed {
-		return
+		return false
 	}
-	log.Printf("indexer: %d projects, +%d -%d, indexed=%v",
-		res.Admitted, len(res.Added), len(res.Removed), res.Indexed)
+	log.Printf("indexer: %d projects, +%d -%d, indexed=%q queue=%d",
+		res.Admitted, len(res.Added), len(res.Removed), res.PassIndexed, res.QueueDepth)
 	for _, p := range res.Added {
 		log.Printf("indexer: added %s", p)
 	}
 	for _, p := range res.Removed {
 		log.Printf("indexer: removed %s", p)
 	}
+	return res.QueueDepth > 0
 }

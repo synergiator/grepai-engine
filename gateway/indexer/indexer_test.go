@@ -68,18 +68,20 @@ func newTestIndexer(t *testing.T, root string, mode Mode) (*Indexer, string) {
 			},
 			Roots:             []Root{{Path: root, Mode: mode}},
 			RegistryPath:      reg,
+			PassHomeDir:       filepath.Join(dir, "state", "passes"),
 			AllowlistPath:     filepath.Join(dir, "state", "allow"),
 			StatePath:         filepath.Join(dir, "state", "completed"),
+			IndexedPath:       filepath.Join(dir, "state", "index-meta.json"),
+			QueuePath:         filepath.Join(dir, "state", "queue.json"),
+			MaxPassAttempts:   3,
 			QdrantEndpoint:    srv.URL,
 			QdrantPort:        6334,
 			VectorSize:        1024,
 			ReconcileInterval: 1000,
 			ExcludeDirs:       DefaultExcludeDirs,
 		},
-		qd:          newQdrantClient(srv.URL, 6334),
-		grepaiBin:   bin,
-		grepaiHome:  dir,
-		lastIndexed: map[string]time.Time{},
+		qd:        newQdrantClient(srv.URL, 6334),
+		grepaiBin: bin,
 	}
 	return ix, dir
 }
@@ -260,48 +262,27 @@ func TestFreshRegistryGetsUsableEmbedder(t *testing.T) {
 // redeploys while the service reported healthy.
 func TestInterruptedBackfillResumes(t *testing.T) {
 	root := t.TempDir()
-	mkRepo(t, filepath.Join(root, "one"))
-	mkRepo(t, filepath.Join(root, "two"))
+	one, two := filepath.Join(root, "one"), filepath.Join(root, "two")
+	mkRepo(t, one)
+	mkRepo(t, two)
 	ix, dir := newTestIndexer(t, root, ModeAuto)
 
-	// First reconcile completes the pass and records it.
-	res, err := ix.Reconcile(context.Background())
-	if err != nil {
-		t.Fatalf("first Reconcile: %v", err)
+	if res, err := ix.Reconcile(context.Background()); err != nil || res.PassIndexed != one || res.QueueDepth != 1 {
+		t.Fatalf("first pass = %+v, %v", res, err)
 	}
-	if !res.Indexed {
-		t.Fatal("the first pass did not index")
+	ix = &Indexer{cfg: ix.cfg, qd: ix.qd, grepaiBin: ix.grepaiBin}
+	if res, err := ix.Reconcile(context.Background()); err != nil || res.PassIndexed != two || res.QueueDepth != 0 {
+		t.Fatalf("pass after restart = %+v, %v", res, err)
 	}
-	runs := len(readCalls(t, dir))
-
-	// Now simulate an interruption: no recorded completion, same project set.
-	if err := os.Remove(ix.cfg.StatePath); err != nil {
-		t.Fatalf("remove completion state: %v", err)
+	if res, err := ix.Reconcile(context.Background()); err != nil || res.Indexed {
+		t.Fatalf("completed workspace reran: %+v, %v", res, err)
 	}
-
-	res, err = ix.Reconcile(context.Background())
-	if err != nil {
-		t.Fatalf("second Reconcile: %v", err)
+	if calls := readCalls(t, dir); len(calls) != 2 {
+		t.Fatalf("expected one invocation per repository, got %v", calls)
 	}
-	if !res.Indexed {
-		t.Fatal("an incomplete pass was not retried: the workspace can never finish indexing")
-	}
-	if len(readCalls(t, dir)) != runs+1 {
-		t.Fatalf("index ran %d times, want %d", len(readCalls(t, dir)), runs+1)
-	}
-
-	// And once completed, an unchanged set must NOT re-index: that is the
-	// behaviour the original guard was protecting, and it must survive.
-	before := len(readCalls(t, dir))
-	res, err = ix.Reconcile(context.Background())
-	if err != nil {
-		t.Fatalf("third Reconcile: %v", err)
-	}
-	if res.Indexed {
-		t.Fatal("an unchanged, completed set was re-indexed")
-	}
-	if len(readCalls(t, dir)) != before {
-		t.Fatalf("index ran again on an unchanged completed set: %d -> %d", before, len(readCalls(t, dir)))
+	indexed, err := readIndexed(ix.cfg.IndexedPath)
+	if err != nil || indexed[one].IsZero() || indexed[two].IsZero() {
+		t.Fatalf("missing persisted completions: %v, %v", indexed, err)
 	}
 }
 
@@ -320,8 +301,49 @@ func TestCompletionIsNotRecordedWhenThePassFails(t *testing.T) {
 	if _, err := ix.Reconcile(context.Background()); err == nil {
 		t.Fatal("a failing index run reported success")
 	}
-	if got := completedFingerprint(ix.cfg.StatePath); got != "" {
-		t.Fatalf("a failed pass recorded completion: %q", got)
+	if indexed, err := readIndexed(ix.cfg.IndexedPath); err != nil || len(indexed) != 0 {
+		t.Fatalf("a failed pass recorded completion: %v, %v", indexed, err)
+	}
+}
+
+func TestReconcileDefersFailedRepositoryAndDropsItWhenRemoved(t *testing.T) {
+	root := t.TempDir()
+	broken, healthy := filepath.Join(root, "broken"), filepath.Join(root, "healthy")
+	mkRepo(t, broken)
+	mkRepo(t, healthy)
+	ix, _ := newTestIndexer(t, root, ModeAuto)
+	t.Setenv("BROKEN_REPO", broken)
+	script := `#!/bin/sh
+if grep -Fq "$BROKEN_REPO" "$HOME/.grepai/workspace.yaml"; then
+  echo 'repository unreadable' >&2
+  exit 1
+fi
+`
+	if err := os.WriteFile(ix.grepaiBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < ix.cfg.MaxPassAttempts; i++ {
+		if res, err := ix.Reconcile(context.Background()); err == nil || res.PassFailed != broken {
+			t.Fatalf("attempt %d: %+v, %v", i+1, res, err)
+		}
+	}
+	if res, err := ix.Reconcile(context.Background()); err != nil || res.PassIndexed != healthy {
+		t.Fatalf("healthy repository was blocked: %+v, %v", res, err)
+	}
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, ok := queue.head()
+	if !ok || item.Path != broken || item.Attempts != ix.cfg.MaxPassAttempts ||
+		!strings.Contains(item.LastError, "repository unreadable") {
+		t.Fatalf("lost failed pass diagnostics: %+v", queue)
+	}
+	if err := os.RemoveAll(broken); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := ix.Reconcile(context.Background()); err != nil || res.QueueDepth != 0 || res.Indexed {
+		t.Fatalf("removed repository did not leave queue: %+v, %v", res, err)
 	}
 }
 

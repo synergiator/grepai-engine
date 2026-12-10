@@ -1,31 +1,33 @@
 package indexer
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
+	"time"
 )
 
-// Completion state: which project set has actually been indexed to the end.
-//
-// Why this exists. The indexer originally ran an index pass only when the
-// project set changed, which conflated two different facts: "the registry now
-// lists these projects" and "those projects have been indexed". Measured
-// 2026-12-09, an interrupted backfill then never resumed - the registry was
-// already correct, so every reconcile reported no change, and the workspace sat
-// at 1 of 320 projects through four redeploys while reporting healthy.
-//
-// The distinction is cheap to record. A pass that returns successfully writes
-// the fingerprint of the set it completed; a reconcile runs a pass when the set
-// changed OR the recorded fingerprint is not the current one. Because grepai's
-// embedding is incremental and persisted (measured: a re-run over indexed
-// content issues zero embed requests), re-running after an interruption costs
-// only the files that were not finished.
+func readIndexed(path string) (map[string]time.Time, error) {
+	indexed := make(map[string]time.Time)
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return indexed, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &indexed); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if indexed == nil {
+		return nil, fmt.Errorf("invalid completion map in %s", path)
+	}
+	return indexed, nil
+}
 
 // fingerprint identifies a project set by path only: names are derived from
 // paths, so a name change is not a reason to re-index, while a path appearing or
@@ -42,21 +44,6 @@ func fingerprint(repos []Repo) string {
 		h.Write([]byte{'\n'})
 	}
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-// completedFingerprint returns the fingerprint of the last set indexed to the
-// end, or "" when no pass has ever completed.
-func completedFingerprint(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	if !sc.Scan() {
-		return ""
-	}
-	return strings.TrimSpace(sc.Text())
 }
 
 // recordCompletion stores the fingerprint by rename, so a crash mid-write cannot

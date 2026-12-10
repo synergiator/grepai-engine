@@ -91,16 +91,10 @@ open(p,"w").write(t.replace(old,"""	payload, _ := json.Marshal(map[string]any{
 mutate indexer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="""	if !needIndex {
-		ix.setRunState(nil, false)
-		return res, nil
-	}"""
-assert old in t, "change guard not found"
-open(p,"w").write(t.replace(old,"""	if false {
-		ix.setRunState(nil, false)
-		return res, nil
-	}"""))
-' TestReconcileIndexesOnlyOnChange "index run on every reconcile regardless of change"
+old="""if _, ok := indexed[repo.Path]; !ok && queue.enqueue(repo.Path, "discover") {"""
+assert old in t, "completion guard not found"
+open(p,"w").write(t.replace(old,"""if queue.enqueue(repo.Path, "discover") {"""))
+' TestReconcileIndexesOnlyOnChange "completed repository requeued every reconcile"
 
 mutate registry.go '
 import sys
@@ -180,34 +174,24 @@ open(p,"w").write(t.replace(old,"""	if ok && sameProjects(existing.Projects, wan
 mutate indexer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="""	needIndex := changed || completedFingerprint(ix.cfg.StatePath) != want"""
-assert old in t, "resume condition not found"
-open(p,"w").write(t.replace(old,"	needIndex := changed"))
+old="""	item, ok := queue.head()
+	if !ok {"""
+assert old in t, "pending pass lookup not found"
+open(p,"w").write(t.replace(old,"""	item, ok := queue.head()
+	if !ok || len(res.Added) == 0 {"""))
 ' TestInterruptedBackfillResumes "interrupted backfill never resumes"
 
 # Completion recorded before the pass: a failed pass marks the set done.
 mutate indexer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="""	if err := ix.runIndex(ctx); err != nil {
-		ix.setRunState(err, false)
-		return res, err
-	}
-	// Only now is the set indexed to the end. Recorded after the pass, so an
-	// interrupted run leaves the previous fingerprint in place and is retried.
-	if err := recordCompletion(ix.cfg.StatePath, want); err != nil {
-		ix.setRunState(err, false)
-		return res, fmt.Errorf("record completion: %w", err)
+old="""	indexed[item.Path] = time.Now()
+	if err := writeIndexJSON(ix.cfg.IndexedPath, indexed); err != nil {
+		return res, fmt.Errorf("record pass completion: %w", err)
 	}"""
-assert old in t, "completion ordering not found"
-open(p,"w").write(t.replace(old,"""	if err := recordCompletion(ix.cfg.StatePath, want); err != nil {
-		ix.setRunState(err, false)
-		return res, fmt.Errorf("record completion: %w", err)
-	}
-	if err := ix.runIndex(ctx); err != nil {
-		ix.setRunState(err, false)
-		return res, err
-	}"""))
+start="""	if err := ix.runPass(ctx, admitted[item.Path]); err != nil {"""
+assert old in t and start in t, "completion ordering not found"
+open(p,"w").write(t.replace(old,"").replace(start,old+"\n"+start))
 ' TestCompletionIsNotRecordedWhenThePassFails "completion recorded before the pass"
 
 # Status takes the reconcile lock: /status hangs for the whole index run, which
@@ -216,11 +200,11 @@ mutate indexer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
 old="""	ix.stateMu.Lock()
-	lastRun, lastErr, indexing := ix.lastRun, ix.lastErr, ix.indexing
+	lastRun, lastErr, current := ix.lastRun, ix.lastErr, ix.current
 	ix.stateMu.Unlock()"""
 assert old in t, "state read not found"
 open(p,"w").write(t.replace(old,"""	ix.mu.Lock()
-	lastRun, lastErr, indexing := ix.lastRun, ix.lastErr, ix.indexing
+	lastRun, lastErr, current := ix.lastRun, ix.lastErr, ix.current
 	ix.mu.Unlock()"""))
 ' TestStatusAnswersDuringAReconcile "status blocks on the reconcile lock"
 

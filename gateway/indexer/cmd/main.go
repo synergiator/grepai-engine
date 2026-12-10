@@ -105,6 +105,10 @@ func serve(cfg indexer.Config, ix *indexer.Indexer, ctx context.Context) {
 			"vector_size": s.VectorSize,
 			"interval":    s.Interval.String(),
 			"indexing":    s.Indexing,
+			"queue_depth": s.QueueDepth,
+		}
+		if s.Current != "" {
+			out["current"] = s.Current
 		}
 		var roots []rootsJSON
 		for _, rt := range s.Roots {

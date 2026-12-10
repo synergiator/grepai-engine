@@ -67,12 +67,19 @@ type Config struct {
 	// RegistryPath is the workspace registry this process owns. It must be
 	// the same file grepai reads, which is $HOME/.grepai/workspace.yaml.
 	RegistryPath string
+	// PassHomeDir holds the private scratch HOME for each repository pass.
+	PassHomeDir string
 	// AllowlistPath records repositories admitted on request, so a rebuild of
 	// the registry does not lose them.
 	AllowlistPath string
 	// StatePath records which project set was indexed to the end, so an
 	// interrupted backfill resumes instead of being treated as complete.
 	StatePath string
+	// IndexedPath and QueuePath persist completed and pending repository passes.
+	IndexedPath string
+	QueuePath   string
+	// MaxPassAttempts is the number of failures before a pass yields its rank.
+	MaxPassAttempts int
 
 	// Embedder is what grepai must use for the workspace. It points at the
 	// in-container adapter: the real provider credentials live in the adapter,
@@ -124,6 +131,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ReconcileInterval: 120 * time.Second,
 		Debounce:          3 * time.Second,
 		WatchRoots:        true,
+		MaxPassAttempts:   3,
 	}
 	if cfg.Workspace == "" {
 		cfg.Workspace = "code"
@@ -137,6 +145,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("HOME is not set: the workspace registry location is unknown")
 	}
 	cfg.RegistryPath = filepath.Join(home, ".grepai", "workspace.yaml")
+	cfg.PassHomeDir = filepath.Join(home, ".grepai", "pass-home")
 
 	if v := strings.TrimSpace(getenv("INDEXER_ALLOWLIST")); v != "" {
 		cfg.AllowlistPath = v
@@ -144,6 +153,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		cfg.AllowlistPath = filepath.Join(home, ".grepai", "index-allowlist")
 	}
 	cfg.StatePath = filepath.Join(home, ".grepai", "index-completed")
+	cfg.IndexedPath = filepath.Join(home, ".grepai", "index-meta.json")
+	cfg.QueuePath = filepath.Join(home, ".grepai", "index-queue.json")
 
 	if v := strings.TrimSpace(getenv("INDEXER_QDRANT_PORT")); v != "" {
 		n, err := strconv.Atoi(v)
