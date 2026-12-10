@@ -80,7 +80,13 @@ fi
 # This grants no capability the caller did not already have. A user who can
 # reach this line can run `docker exec` themselves, i.e. is already root inside
 # the container.
-exec docker exec -i --user 0:0 --env HOME=/tmp --workdir "$workdir" "$container" \
+# HOME decides which workspace registry grepai reads. It must be the SAME
+# value the container's indexer writes, or `grepai index --workspace X` here
+# reads an empty registry while the indexer updates a different file. The
+# default is the persisted path under the bind mount rather than /tmp, because
+# /tmp is erased on every container recreate and the registry is the only
+# record of which projects exist.
+exec docker exec -i --user 0:0 --env HOME="${GREPAI_HOME:-/proj}" --workdir "$workdir" "$container" \
   setpriv --reuid "$(id -u)" --regid "$(id -g)" \
   --groups "$(id -G | tr ' ' ',')" \
   -- /usr/local/bin/grepai "$@"

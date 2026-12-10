@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# What is the index state of this directory? Prints one line, exits with a code
+# callers can branch on.
+#
+# Why this exists. `grepai-ctx` refreshed the index on every call. That is right
+# for the case it was written for - a small edit, tens of milliseconds - and
+# catastrophic for a first index. Measured 2026-12-09 in a 142 MB checkout:
+# `grepai index` managed 14 of 7858 chunks in 120 seconds against CPU-bound
+# Ollama (1.6 s per embedding, serialised), so a first index is hours of work.
+# The caller saw no output and was killed at its 180 s timeout, which reads as
+# "the tool is broken" when the truth is "this checkout has never been indexed
+# and indexing it is an hours-long decision nobody was asked to make".
+#
+# So the states have to be distinguishable BEFORE anyone pays that cost:
+#
+#   workspace    covered by the shared multi-repository index, nothing of its
+#                own: search there (read-only, safe while a backfill runs)
+#   project      has its own .grepai index and nobody is writing it: refresh is
+#                cheap, proceed
+#   busy         has its own index but another process holds the writer lock,
+#                and it is not covered by the workspace: wait, do not fight it
+#   admitted     asked for on request and queued; the registry is rewritten at
+#                the end of a pass, so this window is real and must be visible
+#   unindexed    no index at all: the caller must decide, because the cost is
+#                measured in hours for a large checkout
+#   unknown      could not read the lock state: refuse rather than guess
+#
+# Lock detection uses flock(), not the lock file's existence. Two measurements
+# from 2026-12-09 made that the only workable test:
+#
+#   * grepai leaves writer.lock behind after a clean run, so "the file exists"
+#     is true on essentially every indexed project.
+#   * the workspace backfill opens all 320 project locks at once and holds them
+#     for the whole run - measured 320 writer.lock fds on one process - so
+#     fuser(1) and any existence check report every /proj/repos repository as
+#     busy for hours.
+#
+# flock answers the question the lock actually asks: is a writer holding THIS
+# inode right now. It is also why this script never deletes a lock file; flock
+# is per-inode, so unlinking one that a live writer holds would hand the next
+# writer a different inode and defeat the exclusion entirely.
+set -euo pipefail
+
+emit() { printf '%s\n' "$1"; }
+
+ws_registry="${GREPAI_WS_REGISTRY:-/proj/.grepai/workspace.yaml}"
+container="${GREPAI_CONTAINER:-grepai-engine}"
+
+# Print the registry's project name for a root, or nothing. Search needs the name
+# to scope a workspace query: measured 2026-12-09, an unscoped workspace search
+# returned an unrelated sibling project at the top score, which is the wrong
+# scope for a question about this checkout.
+if [[ "${1:-}" == "--project-name" ]]; then
+  want="${2:-.}"
+  if [[ -r "$ws_registry" ]]; then
+    entry="$(grep -B1 -E "^[[:space:]]*path:[[:space:]]*$want[[:space:]]*$" "$ws_registry" 2>/dev/null || true)"
+  elif command -v docker >/dev/null 2>&1 && docker inspect "$container" >/dev/null 2>&1; then
+    entry="$(docker exec "$container" grep -B1 -E "^[[:space:]]*path:[[:space:]]*$want[[:space:]]*$" \
+      /proj/.grepai/workspace.yaml 2>/dev/null || true)"
+  else
+    entry=""
+  fi
+  printf '%s\n' "$entry" | sed -n 's/^[[:space:]]*-[[:space:]]*name:[[:space:]]*//p' | head -1
+  exit 0
+fi
+
+# Resolve before entering: `cd` into a missing path fails with its own error and
+# a bare exit 1, which a caller cannot tell apart from a crash.
+target="${1:-.}"
+if [[ ! -d "$target" ]]; then
+  emit "missing"
+  exit 10
+fi
+root="$(cd -- "$target" && pwd -P)"
+state_dir="$root/.grepai"
+
+# Is it covered by the shared workspace index? The registry is written by the
+# container as root with mode 0600, so a host read fails with permission denied
+# rather than "not found". Ask the container instead, and treat an unreadable
+# registry as "cannot tell" rather than "not indexed": guessing wrong sends a
+# workspace repository down the per-project path and duplicates its content.
+# Admitted on request but not yet in the registry: the registry is rewritten at
+# the end of a reconcile pass, so there is a real window where an agent has asked
+# for a repository and nothing indicates it. Reporting "unindexed" there invites
+# the caller to ask again, or to build a private index, for work already queued.
+allowlist="${GREPAI_ALLOWLIST:-/proj/.grepai/index-allowlist}"
+admitted() {
+  local hit=""
+  if [[ -r "$allowlist" ]]; then
+    hit="$(grep -E "^[[:space:]]*$root[[:space:]]*$" "$allowlist" 2>/dev/null || true)"
+  elif command -v docker >/dev/null 2>&1 && docker inspect "$container" >/dev/null 2>&1; then
+    hit="$(docker exec "$container" grep -E "^[[:space:]]*$root[[:space:]]*$" \
+      /proj/.grepai/index-allowlist 2>/dev/null || true)"
+  fi
+  [[ -n "$hit" ]]
+}
+
+in_workspace() {
+  local lookup=""
+  if [[ -r "$ws_registry" ]]; then
+    lookup="$(grep -E "^[[:space:]]*path:[[:space:]]*$root[[:space:]]*$" "$ws_registry" 2>/dev/null || true)"
+  elif command -v docker >/dev/null 2>&1 && docker inspect "$container" >/dev/null 2>&1; then
+    lookup="$(docker exec "$container" grep -E "^[[:space:]]*path:[[:space:]]*$root[[:space:]]*$" \
+      /proj/.grepai/workspace.yaml 2>/dev/null || true)"
+  fi
+  [[ -n "$lookup" ]]
+}
+
+# 0 = held by a live writer, 1 = free, 2 = cannot tell.
+# -E 75 separates "held" from every other flock failure; without it a permission
+# error or a missing binary is indistinguishable from a conflict and would be
+# reported as busy forever.
+lock_held() {
+  local lock="$1" rc=0
+  [[ -f "$lock" ]] || return 1
+  if command -v flock >/dev/null 2>&1; then
+    flock -n -E 75 "$lock" -c true 2>/dev/null || rc=$?
+    case "$rc" in
+      0)  return 1 ;;
+      75) return 0 ;;
+      *)  return 2 ;;
+    esac
+  fi
+  return 2
+}
+
+lock="$state_dir/writer.lock"
+# Only index.gob is the vector index. symbols.gob is the symbol table, which
+# grepai writes even for repositories it never finished embedding, so counting
+# it as "has an index" made an unindexed checkout look searchable.
+has_own_index=0
+if [[ -f "$state_dir/index.gob" ]]; then
+  has_own_index=1
+fi
+
+held=1
+# lock_held returns 0 held, 1 free, 2 unknown. The `||` form keeps the call
+# inside a condition list so `set -e` does not exit on a non-zero verdict; the
+# earlier `|| held=$?` form read a successful "held" (exit 0) as the default
+# "free", which reported every locked project as refreshable.
+rc=0
+lock_held "$lock" || rc=$?
+case "$rc" in
+  0) held=0 ;;
+  1) held=1 ;;
+  *) held=2 ;;
+esac
+
+if [[ $has_own_index -eq 1 ]]; then
+  case "$held" in
+    1)
+      emit "project"
+      exit 0
+      ;;
+    0)
+      # Its own index cannot be refreshed while a writer holds the lock, but the
+      # shared workspace index is current and read-only, so searching there is
+      # still a truthful answer. The caller is told the scope so it can judge.
+      if in_workspace; then
+        emit "workspace"
+        exit 0
+      fi
+      emit "busy"
+      exit 4
+      ;;
+    *)
+      emit "unknown"
+      exit 11
+      ;;
+  esac
+fi
+
+# No index of its own.
+if in_workspace; then
+  emit "workspace"
+  exit 0
+fi
+
+if admitted; then
+  emit "admitted"
+  exit 12
+fi
+
+case "$held" in
+  0) emit "busy"; exit 4 ;;
+  1) emit "unindexed"; exit 3 ;;
+  *) emit "unknown"; exit 11 ;;
+esac

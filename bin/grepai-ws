@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# Workspace index operations for the shared multi-repository index.
+#
+# Why this exists. grepai's own CLI is per-project: `grepai search` and
+# `grepai index` act on the repository you are standing in. The workspace index
+# maintained by grepai-indexer covers 320 repositories under /proj/repos, and
+# none of that surface is reachable from the project commands - there is no way
+# to ask "is my repository indexed", "how far along is the backfill", or "admit
+# this repository so it becomes searchable".
+#
+# Deliberately a shell command, not an MCP server: an agent that already has a
+# shell gains nothing from a process to maintain, and one more protocol surface
+# is one more thing that can be down.
+set -euo pipefail
+
+root="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+container="${GREPAI_CONTAINER:-grepai-engine}"
+status_url="${GREPAI_INDEXER_URL:-http://127.0.0.1:11437}"
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: grepai-ws COMMAND [ARGS]
+
+Workspace index operations, spanning every repository the indexer maintains.
+
+Commands:
+  status                  Backfill progress: projects indexed, points, pacer.
+  projects [PATTERN]      List indexed repositories, optionally filtered.
+  has PATH                Exit 0 if PATH is indexed, 1 if not.
+  request PATH            Admit a repository under a request-mode root so it is
+                          indexed on the next reconcile. Prints what happened.
+  search [-n LIMIT] QUERY Search ACROSS all repositories, not just this one.
+  pacer                   Current pacing: mode, band, effective rpm, delays.
+  state [PATH]            What is the index state of PATH (default: .)? One
+                          line plus what to do about it.
+  ensure [PATH]           Wait-free admission: report state, and if PATH is
+                          unindexed and under an auto root, say that the
+                          backfill will reach it; if under a request root,
+                          admit it. Never starts hours of indexing silently.
+
+Why request exists: /proj/on-demand is request-mode. A repository there is ignored
+until an agent asks for it, and stays indexed afterwards. /proj/repos is
+auto-mode: everything there is indexed without asking.
+
+Exit codes: 0 ok, 1 not found / not indexed, 2 usage, 3 indexer unreachable.
+USAGE
+}
+
+die_unreachable() {
+  echo "grepai-ws: the indexer is not reachable at $status_url" >&2
+  echo "  is $container running? docker ps --filter name=$container" >&2
+  exit 3
+}
+
+# All remote calls go through docker exec: the status server binds loopback
+# inside the container and is deliberately not published on the host.
+remote() { docker exec "$container" "$@"; }
+
+cmd_status() {
+  local raw
+  raw="$(remote curl -s "$status_url/status")" || die_unreachable
+  [[ -n "$raw" ]] || die_unreachable
+
+  local points projects pacer_rpm pacer_band
+  points="$(remote curl -s http://qdrant:6333/collections/workspace_code 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["points_count"])' 2>/dev/null || echo "?")"
+  pacer_rpm="$(remote curl -s http://127.0.0.1:11436/metrics 2>/dev/null \
+    | awk '/^grepai_adapter_pacer_effective_rpm /{print $2}' || true)"
+  pacer_band="$(remote curl -s http://127.0.0.1:11436/metrics 2>/dev/null \
+    | sed -n 's/^grepai_adapter_pacer_band{band="\(.*\)"}.*/\1/p' || true)"
+
+  printf '%s' "$raw" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print("workspace     " + str(s.get("workspace", "?")))
+print("projects      " + str(s.get("projects", "?")))
+print("last run      " + str(s.get("last_run", "never")))
+print("indexing      " + ("yes, a pass is running" if s.get("indexing") else "no"))
+print("reconcile     every " + str(s.get("interval", "?")))
+for r in s.get("roots", []):
+    print("root          " + r["path"] + " (" + r["mode"] + ")")
+if s.get("last_error"):
+    print("last error    " + s["last_error"])
+'
+  echo "points        ${points:-?}"
+  if [[ -n "${pacer_rpm:-}" ]]; then
+    echo "pacing        ${pacer_band:-?} band, effective ${pacer_rpm} rpm"
+  fi
+  echo
+  echo "An interrupted backfill resumes on the next reconcile: indexing runs"
+  echo "until the current project set is completed, not only when it changes."
+}
+
+cmd_projects() {
+  local pattern="${1:-}"
+  remote grep "path: /" /proj/.grepai/workspace.yaml 2>/dev/null \
+    | sed 's/.*path: //' \
+    | { if [[ -n "$pattern" ]]; then grep -F "$pattern" || true; else cat; fi; } \
+    | sort
+}
+
+cmd_has() {
+  local path="${1:-}"
+  [[ -n "$path" ]] || { usage; exit 2; }
+  # Resolve so a relative path or a symlinked cwd matches the registry, which
+  # records absolute paths.
+  path="$(readlink -f "$path" 2>/dev/null || printf '%s' "$path")"
+  if remote grep -qE "^[[:space:]]*path:[[:space:]]*$path[[:space:]]*$" /proj/.grepai/workspace.yaml 2>/dev/null; then
+    echo "indexed: $path"
+    return 0
+  fi
+  echo "not indexed: $path"
+  return 1
+}
+
+cmd_request() {
+  local path="${1:-}"
+  [[ -n "$path" ]] || { usage; exit 2; }
+  path="$(readlink -f "$path" 2>/dev/null || printf '%s' "$path")"
+  local raw
+  raw="$(remote curl -s -X POST "$status_url/request?path=$path")" || die_unreachable
+  printf '%s' "$raw" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+try:
+    d = json.loads(raw)
+except Exception:
+    print("unexpected response: " + raw[:200])
+    raise SystemExit(1)
+if d.get("admitted"):
+    print("admitted: " + d["admitted"])
+    print("  " + d.get("note", "indexed on the next reconcile"))
+else:
+    print("not admitted: " + json.dumps(d))
+    raise SystemExit(1)
+'
+}
+
+cmd_search() {
+  local limit=10
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n|--limit) [[ $# -ge 2 ]] || { usage; exit 2; }; limit="$2"; shift 2 ;;
+      -h|--help) usage; exit 2 ;;
+      -*) echo "grepai-ws: unknown option $1" >&2; usage; exit 2 ;;
+      *) break ;;
+    esac
+  done
+  [[ $# -ge 1 ]] || { usage; exit 2; }
+  local query="$*"
+
+  # The workspace is selected explicitly: without --workspace grepai searches
+  # the current project, which is exactly the confusion this command removes.
+  remote env HOME=/proj grepai search --workspace code -n "$limit" "$query" 2>&1 | {
+    cat
+  }
+}
+
+cmd_pacer() {
+  remote curl -s http://127.0.0.1:11436/metrics 2>/dev/null \
+    | grep -E '^grepai_adapter_pacer' \
+    | sed -e 's/^grepai_adapter_pacer_//' \
+    | sort \
+    || die_unreachable
+}
+
+cmd_state() {
+  local path="${1:-.}" bin state
+  bin="$(dirname "$(readlink -f "$0")")/grepai-state"
+  [[ -x "$bin" ]] || { echo "grepai-ws: grepai-state not found beside $0" >&2; exit 2; }
+  state="$("$bin" "$path" 2>/dev/null || true)"
+  state="$(printf '%s' "$state" | head -1)"
+  local proj chunks=""
+  proj="$("$bin" --project-name "$(readlink -f "$path" 2>/dev/null || printf '%s' "$path")" 2>/dev/null || true)"
+  if [[ -n "$proj" ]]; then
+    chunks="$(remote curl -s -X POST http://qdrant:6333/collections/workspace_code/points/count \
+      -H 'Content-Type: application/json' \
+      -d "{\"exact\":true,\"filter\":{\"must\":[{\"key\":\"file_path\",\"match\":{\"text\":\"code/${proj}/\"}}]}}" \
+      2>/dev/null | sed -n 's/.*"count":\([0-9]*\).*/\1/p' || true)"
+  fi
+  printf 'state    %s\n' "${state:-unknown}"
+  printf 'path     %s\n' "$(readlink -f "$path" 2>/dev/null || printf '%s' "$path")"
+  [[ -n "$proj"  ]] && printf 'project  %s\n' "$proj"
+  [[ -n "$chunks" ]] && printf 'chunks   %s\n' "$chunks"
+  case "$state" in
+    workspace)
+      echo
+      echo "Covered by the shared workspace index. Search it, do not index it"
+      echo "per-project (that would duplicate the content)."
+      if [[ -n "$chunks" ]] && (( chunks < 200 )); then
+        echo
+        echo "caveat: only ${chunks} chunks so far, so the backfill has probably"
+        echo "  not finished this project. An absent match means 'not indexed"
+        echo "  yet', not 'not present'."
+      fi
+      return 0 ;;
+    project)
+      echo
+      echo "This checkout has its own index; a refresh is cheap."
+      return 0 ;;
+    busy)
+      echo
+      echo "Another process is indexing this right now. Retry shortly."
+      return 6 ;;
+    admitted)
+      echo
+      echo "Queued: admitted on request, waiting for the next reconcile to add it"
+      echo "to the registry and index it. No action needed."
+      return 0 ;;
+    unindexed|missing)
+      echo
+      if [[ "$state" == "missing" ]]; then
+        echo "No such directory."
+        return 1
+      fi
+      echo "No index. Building one is hours of work for a large checkout, so"
+      echo "this is a decision, not a refresh:"
+      echo
+      echo "  grepai-ws ensure PATH   admit it now if under a request root"
+      echo "  grepai-ws status        see backfill progress"
+      return 3 ;;
+    *)
+      echo
+      echo "Could not read the lock state. Not guessing."
+      return 11 ;;
+  esac
+}
+
+cmd_ensure() {
+  local path="${1:-.}" bin state
+  path="$(readlink -f "$path" 2>/dev/null || printf '%s' "$path")"
+  bin="$(dirname "$(readlink -f "$0")")/grepai-state"
+  state="$("$bin" "$path" 2>/dev/null || true)"; state="$(printf '%s' "$state" | head -1)"
+  case "$state" in
+    workspace|project)
+      echo "ok: $state (nothing to do)"
+      return 0 ;;
+    admitted)
+      echo "queued: already admitted, waiting for the backfill (nothing to do)"
+      return 0 ;;
+    busy)
+      echo "wait: indexing in progress for $path" >&2
+      return 6 ;;
+  esac
+  # Unindexed: decide by root mode instead of starting work nobody asked for.
+  local raw root_mode=""
+  raw="$(remote curl -s "$status_url/status")" || die_unreachable
+  root_mode="$(printf '%s' "$raw" | python3 -c '
+import json, sys
+path = sys.argv[1]
+try:
+    s = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+best = None
+for r in s.get("roots", []):
+    rp = r["path"].rstrip("/")
+    if path == rp or path.startswith(rp + "/"):
+        if best is None or len(rp) > len(best[0]):
+            best = (rp, r["mode"])
+if best:
+    print(best[1])
+' "$path" 2>/dev/null || true)"
+  case "$root_mode" in
+    auto)
+      echo "admitted: this is under an auto root, so the backfill will reach it."
+      echo "  no action needed; 'grepai-ws status' shows progress"
+      return 0 ;;
+    request)
+      cmd_request "$path"
+      return $? ;;
+    *)
+      echo "not covered: $path is under no configured root." >&2
+      echo "  add it to the indexer roots, or build a private index with" >&2
+      echo "  'grepai init && grepai index' (separate, duplicates content)" >&2
+      return 1 ;;
+  esac
+}
+
+[[ $# -ge 1 ]] || { usage; exit 2; }
+command="$1"; shift
+case "$command" in
+  status)   cmd_status ;;
+  projects) cmd_projects "$@" ;;
+  has)      cmd_has "$@" ;;
+  request)  cmd_request "$@" ;;
+  search)   cmd_search "$@" ;;
+  pacer)    cmd_pacer ;;
+  state)    cmd_state "$@" ;;
+  ensure)   cmd_ensure "$@" ;;
+  -h|--help|help) usage ;;
+  *) echo "grepai-ws: unknown command $command" >&2; usage; exit 2 ;;
+esac

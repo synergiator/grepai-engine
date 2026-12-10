@@ -35,6 +35,28 @@ func (a *Adapter) writeMetrics(w io.Writer) {
 	}
 
 	fmt.Fprintf(w, "# TYPE grepai_adapter_requests_total counter\ngrepai_adapter_requests_total %d\n", requests)
+	// Pacing. Without these a throttled service reads as a slow provider, and
+	// a ceiling that is wrong is invisible.
+	snap := a.pacer.Snapshot()
+	fmt.Fprintf(w, "# TYPE grepai_adapter_pacer_mode gauge\n")
+	mode := 0
+	if snap.Mode == PaceOn {
+		mode = 1
+	} else if snap.Mode == PaceObserve {
+		mode = 2
+	}
+	fmt.Fprintf(w, "grepai_adapter_pacer_mode{mode=\"%s\"} %d\n", snap.Mode, mode)
+	fmt.Fprintf(w, "# TYPE grepai_adapter_pacer_effective_rpm gauge\ngrepai_adapter_pacer_effective_rpm %d\n", snap.EffectiveRPM)
+	fmt.Fprintf(w, "# TYPE grepai_adapter_pacer_target gauge\ngrepai_adapter_pacer_target %g\n", snap.Target)
+	fmt.Fprintf(w, "# TYPE grepai_adapter_pacer_backoff gauge\ngrepai_adapter_pacer_backoff %g\n", snap.Backoff)
+	fmt.Fprintf(w, "# TYPE grepai_adapter_pacer_band gauge\ngrepai_adapter_pacer_band{band=\"%s\"} 1\n", snap.Band)
+	fmt.Fprintf(w, "# TYPE grepai_adapter_pacer_admitted_total counter\ngrepai_adapter_pacer_admitted_total %d\n", snap.Admitted)
+	fmt.Fprintf(w, "# TYPE grepai_adapter_pacer_delayed_total counter\ngrepai_adapter_pacer_delayed_total %d\n", snap.Delayed)
+	// would_delay_seconds is the number that tunes a ceiling: in observe mode
+	// it answers "what would this schedule have cost me" without paying it.
+	fmt.Fprintf(w, "# TYPE grepai_adapter_pacer_would_delay_total counter\ngrepai_adapter_pacer_would_delay_total %d\n", snap.WouldDelay)
+	fmt.Fprintf(w, "# TYPE grepai_adapter_pacer_429_total counter\ngrepai_adapter_pacer_429_total %d\n", snap.RateLimited)
+
 	fmt.Fprintf(w, "# TYPE grepai_adapter_failovers_total counter\ngrepai_adapter_failovers_total %d\n", failovers)
 	// The labelled breakdown names both ends of the switch, so an operator can
 	// tell "primary died" from "primary was rate limited".
