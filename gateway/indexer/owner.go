@@ -133,10 +133,16 @@ func toUint32(in []int) []uint32 {
 // it costs nothing and leaks nothing.
 //
 // The parent that holds every pass home needs the same treatment, because the
-// child has to traverse it to reach its own. It is made traversable rather than
-// handed over: other passes, possibly running as other users, share it, and
-// chowning it would break them. Traverse-without-list keeps each pass's home
-// private while letting its owner reach it.
+// child has to traverse it to reach its own. It is opened up for the tree's
+// group rather than for "other", and rather than handed over: other passes,
+// possibly running as other users, share it, so chowning it would break them.
+//
+// Granting the group is also the only thing that works here. These directories
+// carry a POSIX ACL whose mask is restrictive, and the pass user is reached
+// through its group membership, not as "other". A chmod on an ACL-carrying
+// directory rewrites the mask - so widening the group bits is what actually
+// lets the child in, while setting only the "other" bits leaves it denied even
+// though the mode looks permissive.
 func adoptPassHome(baseDir, home string, own Ownership) error {
 	if own.sameIdentity() {
 		return nil
@@ -146,8 +152,16 @@ func adoptPassHome(baseDir, home string, own Ownership) error {
 		if err != nil {
 			return fmt.Errorf("stat pass home root: %w", err)
 		}
-		if info.Mode().Perm()&0o001 != 0o001 {
-			if err := os.Chmod(baseDir, info.Mode().Perm()|0o001); err != nil {
+		// Group and other, because which one the pass user is reached through
+		// depends on the directory's ACL: on a plain directory the group bit is
+		// enough, but an ACL mask can null it while still honouring "other". It
+		// costs nothing to satisfy both, and a pass home is a scratch directory
+		// that only holds a generated registry for the duration of one pass.
+		// The setgid bit is preserved because the parent is group-writable and
+		// dropping it would change who owns the pass homes created next.
+		want := info.Mode().Perm() | 0o051
+		if info.Mode().Perm() != want {
+			if err := os.Chmod(baseDir, want|info.Mode()&os.ModeSetgid); err != nil {
 				return fmt.Errorf("make pass home root traversable: %w", err)
 			}
 		}

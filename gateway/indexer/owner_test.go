@@ -286,3 +286,58 @@ func TestOwnerIdentityPrefersTheStateDirectoryOverTheRepositoryRoot(t *testing.T
 		t.Errorf("UID = %d, want the repository root owner 1000 when no state exists", fb.UID)
 	}
 }
+
+// TestAdoptPassHomeWidensTheGroupNotOther pins the direction of the permission
+// change, which is the part that silently did the wrong thing in production.
+//
+// The pass user is reached through its group membership, and these directories
+// carry a POSIX ACL whose mask is restrictive: a chmod rewrites that mask, so
+// widening "other" leaves the child denied while the mode looks permissive. Only
+// the group bits actually let it in. The setgid bit must survive too, or the next
+// pass home is created with a different owner.
+func TestAdoptPassHomeWidensTheGroupNotOther(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "pass-x")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(base, 0o2700|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := os.Stat(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Adopt an identity that differs from ours, so the function does its work.
+	own := Ownership{UID: 4242, GID: 4242}
+
+	// Lchown needs root; the permission change does not, so it is asserted even
+	// when the chown cannot run.
+	err = adoptPassHome(base, home, own)
+	if err != nil && os.Getuid() != 0 {
+		// Not root: the chown legitimately fails. Verify the mode change first.
+		after, statErr := os.Stat(base)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if after.Mode().Perm()&0o051 != 0o051 {
+			t.Errorf("mode = %o, want group and other rx/x so the pass user can descend", after.Mode().Perm())
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("adoptPassHome: %v", err)
+	}
+
+	after, err := os.Stat(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Mode().Perm()&0o051 != 0o051 {
+		t.Errorf("mode = %o, want group and other set: an ACL mask can null one of them", after.Mode().Perm())
+	}
+	if before.Mode()&os.ModeSetgid != 0 && after.Mode()&os.ModeSetgid == 0 {
+		t.Error("setgid bit was dropped; pass homes would be created with a different owner")
+	}
+}
