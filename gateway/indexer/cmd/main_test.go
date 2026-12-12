@@ -196,3 +196,49 @@ func TestStatusReportsPositionForQueuedPath(t *testing.T) {
 		t.Fatalf("unqueued path reported a position: %v", notQueued["position"])
 	}
 }
+
+// TestPriorityEndpointNamesTheRealRefusalReason is the guard for a misleading
+// diagnosis. The endpoint used to answer "path is not under a configured root"
+// for every refusal, including a path that IS under a root but has been deleted
+// from disk or is not a repository. An operator reading that checks their config
+// when the actual problem is a missing directory.
+func TestPriorityEndpointNamesTheRealRefusalReason(t *testing.T) {
+	root := t.TempDir()
+	mkRepo(t, filepath.Join(root, "inside"))
+	ix := newHandlerIndexer(t, root, indexer.ModeAuto)
+	mux := newMux(ix)
+
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{
+			name: "under a root but missing from disk",
+			path: filepath.Join(root, "deleted-ago"),
+			want: "path does not exist on disk",
+		},
+		{
+			name: "exists but is not a repository",
+			path: func() string {
+				p := filepath.Join(root, "just-a-dir")
+				_ = os.MkdirAll(p, 0o755)
+				return p
+			}(),
+			want: "path is not a git repository (no .git)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := post(mux, "/priority?path="+tc.path)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			body := decode(t, rec)
+			if body["error"] != tc.want {
+				t.Fatalf("error = %q, want %q (the caller must be told the real reason)",
+					body["error"], tc.want)
+			}
+		})
+	}
+}

@@ -3,6 +3,7 @@ package indexer
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -169,4 +170,118 @@ func TestPrioritiseQueuesRepoThatDoesNotExistOnDisk(t *testing.T) {
 	if len(after.Items) != 1 || after.Items[0].Reason != "discover" {
 		t.Fatalf("a refused priority request changed the queue: %+v", after.Items)
 	}
+}
+
+// TestPrioritiseRefusesPathDiscoverWouldNeverReturn is the guard for a silent
+// lie. Prioritise used to accept any existing directory under a root, so a
+// plain directory (no .git), or one inside an excluded dir, was queued at the
+// HEAD with a 200 "queued". The next reconcile deletes it before running it, so
+// the caller is told "indexed next" and the repository is never indexed at all.
+func TestPrioritiseRefusesPathDiscoverWouldNeverReturn(t *testing.T) {
+	root := t.TempDir()
+	plain := filepath.Join(root, "not-a-repo")
+	if err := os.MkdirAll(plain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// An excluded directory that DOES look like a repo, to prove exclusion is
+	// honoured even when .git is present.
+	excluded := filepath.Join(root, "node_modules")
+	mkRepo(t, excluded)
+
+	ix, _ := newTestIndexer(t, root, ModeAuto)
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"plain directory without .git", plain},
+		{"inside an excluded directory", excluded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queued, err := ix.Prioritise(tc.path)
+			if err != nil {
+				t.Fatalf("Prioritise(%s) returned an error: %v", tc.path, err)
+			}
+			if queued {
+				t.Fatalf("%s was queued, but Discover never returns it - "+
+					"the jump would be silently dropped next reconcile", tc.path)
+			}
+			if !discoveredNever(ix, tc.path) {
+				t.Logf("note: %s is also absent from Discover, confirming the refusal is correct", tc.path)
+			}
+		})
+	}
+}
+
+// TestPrioritiseRefusesNestedRepository: Discover does not descend into a
+// repository it has found, so a nested checkout is never returned. Queuing it
+// puts an item at the head that can never complete.
+func TestPrioritiseRefusesNestedRepository(t *testing.T) {
+	root := t.TempDir()
+	outer := filepath.Join(root, "outer")
+	inner := filepath.Join(outer, "inner")
+	mkRepo(t, outer)
+	mkRepo(t, inner)
+
+	ix, _ := newTestIndexer(t, root, ModeAuto)
+	queued, err := ix.Prioritise(inner)
+	if err != nil {
+		t.Fatalf("Prioritise: %v", err)
+	}
+	if queued {
+		t.Fatal("a nested repository was queued; Discover covers it via its parent and never returns it")
+	}
+}
+
+// TestPrioritiseRefusesRootEscape: the root check is a path prefix, so a path
+// containing .. could pass it while resolving outside every root. It must be
+// cleaned before the check, not after.
+//
+// The escape path is built by string concatenation on purpose. filepath.Join
+// CLEANS its result, which would hand this test an already-normalised path and
+// prove nothing - the mutation that drops filepath.Clean survived because of
+// exactly that mistake.
+func TestPrioritiseRefusesRootEscape(t *testing.T) {
+	root := t.TempDir()
+	mkRepo(t, filepath.Join(root, "real"))
+	outside := t.TempDir()
+	mkRepo(t, filepath.Join(outside, "secret"))
+
+	ix, _ := newTestIndexer(t, root, ModeAuto)
+	escape := root + "/real/../../" + filepath.Base(outside) + "/secret"
+	if filepath.Clean(escape) == escape {
+		t.Fatalf("test fixture is already clean (%q); it cannot exercise .. handling", escape)
+	}
+	// Prove the string-prefix gate alone WOULD accept it, so the refusal can
+	// only come from cleaning.
+	if !strings.HasPrefix(escape+"/", root+"/") {
+		t.Fatalf("fixture does not even reach the prefix gate: %q", escape)
+	}
+
+	queued, err := ix.Prioritise(escape)
+	if err != nil {
+		t.Fatalf("Prioritise: %v", err)
+	}
+	if queued {
+		t.Fatalf("%q escaped the root via .. and was still queued", escape)
+	}
+}
+
+// discoveredNever reports whether Discover omits a path, which is the property
+// the refusals above exist to match.
+func discoveredNever(ix *Indexer, path string) bool {
+	allow, err := readAllowlist(ix.cfg.AllowlistPath)
+	if err != nil {
+		allow = map[string]bool{}
+	}
+	repos, err := Discover(ix.cfg.Roots, allow, ix.cfg.ExcludeDirs)
+	if err != nil {
+		return false
+	}
+	for _, r := range repos {
+		if r.Path == path {
+			return false
+		}
+	}
+	return true
 }

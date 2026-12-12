@@ -184,9 +184,14 @@ func newMux(ix *indexer.Indexer) *http.ServeMux {
 			return
 		}
 		if !queued {
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error": "path is not under a configured root",
-			})
+			// Name the real reason. Reporting "not under a configured root" for
+			// a path that is under a root but deleted (or not a repository)
+			// sends the operator to check the wrong thing.
+			reason, rerr := ix.Eligibility(path)
+			if rerr != nil || reason == "" {
+				reason = "path is not eligible for indexing"
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": reason})
 			return
 		}
 		position := 1
