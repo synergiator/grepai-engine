@@ -220,7 +220,7 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 	return res, nil
 }
 
-func (ix *Indexer) invokeGrepaiIndex(ctx context.Context, home string) error {
+func (ix *Indexer) invokeGrepaiIndex(ctx context.Context, home string, own Ownership) error {
 	cmd := exec.CommandContext(ctx, ix.grepaiBin, "index", "--workspace", ix.cfg.Workspace)
 	// Kill the whole process group, not just the direct child. grepai spawns
 	// helpers, and signalling only the parent leaves them running while the
@@ -233,6 +233,9 @@ func (ix *Indexer) invokeGrepaiIndex(ctx context.Context, home string) error {
 	// Wait gives up, or a child that ignores the signal hangs the pass again.
 	cmd.WaitDelay = 10 * time.Second
 	cmd.Env = append(os.Environ(), "HOME="+home)
+	// Run as the repository's owner so the index and locks this writes stay
+	// usable by that user. See owner.go for why this cannot be a chown.
+	cmd.SysProcAttr = own.credential()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
