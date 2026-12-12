@@ -227,15 +227,21 @@ func (ix *Indexer) invokeGrepaiIndex(ctx context.Context, home string, own Owner
 	// parent's exit is reported as success, so the pass reports a timeout and
 	// the children keep consuming CPU. A dedicated group also stops the signal
 	// from reaching this process, which shares no group with it.
-	cmd.SysProcAttr = withProcessGroup(nil)
+	//
+	// The group and the ownership credential are the SAME field, so they are
+	// composed in one assignment below, after own is known. Writing them as two
+	// assignments silently drops the first: that is how this fix was reverted
+	// once by a git merge that reported "Automatic merge went well".
 	cmd.Cancel = func() error { return killProcessGroup(cmd.Process) }
 	// Cancel is asynchronous: give the group a bounded window to die before
 	// Wait gives up, or a child that ignores the signal hangs the pass again.
 	cmd.WaitDelay = 10 * time.Second
 	cmd.Env = append(os.Environ(), "HOME="+home)
 	// Run as the repository's owner so the index and locks this writes stay
-	// usable by that user. See owner.go for why this cannot be a chown.
-	cmd.SysProcAttr = own.credential()
+	// usable by that user. See owner.go for why this cannot be a chown. The
+	// process group is applied at the same time because SysProcAttr holds both
+	// and only one assignment can win.
+	cmd.SysProcAttr = withProcessGroup(own.credential())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
