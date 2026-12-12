@@ -81,6 +81,14 @@ type Config struct {
 	// MaxPassAttempts is the number of failures before a pass yields its rank.
 	MaxPassAttempts int
 
+	// PassTimeout bounds one repository pass. Without it a grepai child that
+	// never returns cannot be cancelled and never produces an error, so the
+	// retry/defer machinery is bypassed entirely and the whole reconcile loop
+	// stalls for the life of the process. It must be generous enough for the
+	// largest repository (the interface checkout is 478 MB), because exceeding
+	// it kills the pass and spends an attempt.
+	PassTimeout time.Duration
+
 	// Embedder is what grepai must use for the workspace. It points at the
 	// in-container adapter: the real provider credentials live in the adapter,
 	// so the registry carries a placeholder key. Leaving this empty on a fresh
@@ -132,6 +140,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		Debounce:          3 * time.Second,
 		WatchRoots:        true,
 		MaxPassAttempts:   3,
+		PassTimeout:       45 * time.Minute,
 	}
 	if cfg.Workspace == "" {
 		cfg.Workspace = "code"
@@ -193,6 +202,16 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("INDEXER_WATCH_ROOTS=%q is not a boolean", v)
 		}
 		cfg.WatchRoots = b
+	}
+	// A pass timeout is the only thing that can cancel a hung grepai child. It
+	// must be positive: zero would mean "no deadline" and silently restore the
+	// stall this field exists to prevent.
+	if v := strings.TrimSpace(getenv("INDEXER_PASS_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return Config{}, fmt.Errorf("INDEXER_PASS_TIMEOUT=%q is not a positive duration", v)
+		}
+		cfg.PassTimeout = d
 	}
 
 	// Roots are given as `path:mode` pairs so a single variable carries both,
