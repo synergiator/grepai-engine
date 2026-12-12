@@ -142,7 +142,7 @@ sleep 600
 
 	ctx, cancel := context.WithTimeout(context.Background(), ix.cfg.PassTimeout)
 	defer cancel()
-	err := ix.invokeGrepaiIndex(ctx, dir)
+	err := ix.invokeGrepaiIndex(ctx, dir, currentIdentity())
 	if err == nil {
 		t.Fatal("hung child reported success")
 	}
@@ -179,7 +179,7 @@ func TestInvokeDistinguishesShutdownFromDeadline(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(200*time.Millisecond, cancel)
-	err := ix.invokeGrepaiIndex(ctx, dir)
+	err := ix.invokeGrepaiIndex(ctx, dir, currentIdentity())
 	if err == nil {
 		t.Fatal("cancelled child reported success")
 	}
