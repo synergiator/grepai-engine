@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -183,6 +184,12 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 	}
 
 	if err := ix.runPass(ctx, admitted[item.Path]); err != nil {
+		// A cancelled pass is a fault of the repository, not of the process.
+		// Before this distinction existed, a hung child produced no error at
+		// all and the loop stalled; a child killed at the deadline produces
+		// this error, and it must take the same retry/defer path a failing
+		// child takes. Only a cancelled parent is a genuine shutdown, and the
+		// pass deadline is derived from ctx, so the two are distinguishable.
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
@@ -215,12 +222,35 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 
 func (ix *Indexer) invokeGrepaiIndex(ctx context.Context, home string) error {
 	cmd := exec.CommandContext(ctx, ix.grepaiBin, "index", "--workspace", ix.cfg.Workspace)
+	// Kill the whole process group, not just the direct child. grepai spawns
+	// helpers, and signalling only the parent leaves them running while the
+	// parent's exit is reported as success, so the pass reports a timeout and
+	// the children keep consuming CPU. A dedicated group also stops the signal
+	// from reaching this process, which shares no group with it.
+	cmd.SysProcAttr = withProcessGroup(nil)
+	cmd.Cancel = func() error { return killProcessGroup(cmd.Process) }
+	// Cancel is asynchronous: give the group a bounded window to die before
+	// Wait gives up, or a child that ignores the signal hangs the pass again.
+	cmd.WaitDelay = 10 * time.Second
 	cmd.Env = append(os.Environ(), "HOME="+home)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 800 {
 			msg = msg[len(msg)-800:]
+		}
+		// A deadline is the only failure that leaves no output from the child,
+		// so name it explicitly rather than reporting a bare "signal: killed".
+		// Distinguish it from a parent shutdown: the pass context derives from
+		// the parent, so both cancellations land here, and telling an operator
+		// that a shutdown "exceeded the deadline" sends them hunting a timeout
+		// that never fired.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("grepai index for %s exceeded its %s deadline and was killed: %w",
+				ix.cfg.Workspace, ix.cfg.PassTimeout, ctx.Err())
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("grepai index for %s was cancelled: %w", ix.cfg.Workspace, ctx.Err())
 		}
 		return fmt.Errorf("grepai index failed: %w: %s", err, msg)
 	}

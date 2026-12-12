@@ -9,6 +9,15 @@ import (
 )
 
 func (ix *Indexer) runPass(ctx context.Context, repo Repo) (err error) {
+	// Bound the pass. Everything below can block indefinitely inside grepai,
+	// so the deadline has to exist before the child is started: a hung child
+	// never returns, produces no error, and therefore never reaches the retry
+	// path in Reconcile.
+	if ix.cfg.PassTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ix.cfg.PassTimeout)
+		defer cancel()
+	}
 	if err := os.MkdirAll(ix.cfg.PassHomeDir, 0o700); err != nil {
 		return fmt.Errorf("create pass home directory: %w", err)
 	}

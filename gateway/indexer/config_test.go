@@ -78,6 +78,38 @@ func TestLoadConfigRejectsEmptyRootList(t *testing.T) {
 
 // TestLoadConfigDurations: a bad duration must be an error, not a silently
 // ignored value that leaves the default in place.
+// The pass timeout is the only thing that can cancel a hung child, and a zero
+// value means "no deadline" - the stall this field exists to prevent. So the
+// default must be non-zero and a zero or negative override must be refused
+// rather than accepted as a silent disabling.
+func TestLoadConfigPassTimeout(t *testing.T) {
+	cfg, err := LoadConfig(env(baseEnv()))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.PassTimeout != 45*time.Minute {
+		t.Fatalf("default pass timeout: %s, want 45m", cfg.PassTimeout)
+	}
+
+	m := baseEnv()
+	m["INDEXER_PASS_TIMEOUT"] = "10m"
+	cfg, err = LoadConfig(env(m))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.PassTimeout != 10*time.Minute {
+		t.Fatalf("parsed pass timeout: %s", cfg.PassTimeout)
+	}
+
+	for _, bad := range []string{"0", "0s", "-5m", "soon"} {
+		m := baseEnv()
+		m["INDEXER_PASS_TIMEOUT"] = bad
+		if _, err := LoadConfig(env(m)); err == nil {
+			t.Fatalf("INDEXER_PASS_TIMEOUT=%q was accepted; a pass with no deadline is the bug", bad)
+		}
+	}
+}
+
 func TestLoadConfigDurations(t *testing.T) {
 	m := baseEnv()
 	m["INDEXER_RECONCILE_INTERVAL"] = "5m"
