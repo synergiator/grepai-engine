@@ -96,6 +96,12 @@ services:
       INDEXER_RECONCILE_INTERVAL: ${INDEXER_RECONCILE_INTERVAL:-120s}
       INDEXER_DEBOUNCE: ${INDEXER_DEBOUNCE:-3s}
       INDEXER_WATCH_ROOTS: ${INDEXER_WATCH_ROOTS:-true}
+      # Bounds one repository pass so a hung grepai child is cancelled at the
+      # deadline instead of occupying the reconcile loop forever. Declared here
+      # rather than left to the code default so it is visible and tunable from
+      # compose; the code default is the same 45m. Zero is refused by the
+      # indexer, because zero would mean "no deadline".
+      INDEXER_PASS_TIMEOUT: ${INDEXER_PASS_TIMEOUT:-45m}
     volumes:
       - type: bind
         source: ${GREPAI_WORKSPACE:?Set GREPAI_WORKSPACE to an existing absolute directory}
