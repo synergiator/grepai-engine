@@ -177,8 +177,32 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 		}
 	}
 	// Persist ranks before starting a pass so a shutdown can't lose pending work.
+	//
+	// This write is a full-file replace, so it must interlock with Prioritise:
+	// the queue above was read before the delete/enqueue work, and a jump that
+	// landed in that window would otherwise be clobbered by this write. The
+	// window is short (no pass has run yet) but it is real, so take queueMu
+	// rather than argue about the odds.
 	if queueChanged {
-		if err := writeQueue(ix.cfg.QueuePath, queue); err != nil {
+		ix.queueMu.Lock()
+		queue, err = readQueue(ix.cfg.QueuePath)
+		if err == nil {
+			// Re-derive the same edits against the fresh read: drop queued
+			// entries that are no longer admitted, then admit anything not yet
+			// indexed. This keeps a jump that landed in the window.
+			queue.Items = slices.DeleteFunc(queue.Items, func(item QueueItem) bool {
+				_, ok := admitted[item.Path]
+				return !ok
+			})
+			for _, repo := range repos {
+				if _, ok := indexed[repo.Path]; !ok {
+					queue.enqueue(repo.Path, "discover")
+				}
+			}
+			err = writeQueue(ix.cfg.QueuePath, queue)
+		}
+		ix.queueMu.Unlock()
+		if err != nil {
 			return res, fmt.Errorf("persist pending index passes: %w", err)
 		}
 	}
