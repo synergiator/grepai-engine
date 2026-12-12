@@ -292,6 +292,77 @@ func (ix *Indexer) Admit(path string) (bool, error) {
 	return true, writeAllowlist(ix.cfg.AllowlistPath, allow)
 }
 
+// Prioritise moves a repository to the head of the index queue, admitting it
+// first when it is under a request-mode root.
+//
+// It reports whether the path is queued. A path outside every configured root
+// is refused, and so is a path that is no longer on disk: both would otherwise
+// sit at the head as an item no pass can complete, spending an attempt on every
+// reconcile and stalling every repository behind them.
+//
+// Refusing with a nil error is deliberate. "Not eligible" is a fact the caller
+// must report, not a failure of the call, and conflating the two leaves a human
+// waiting on a request that can never be honoured.
+func (ix *Indexer) Prioritise(path string) (bool, error) {
+	path = strings.TrimRight(path, "/")
+
+	eligible := false
+	for _, r := range ix.cfg.Roots {
+		if strings.HasPrefix(path+"/", strings.TrimRight(r.Path, "/")+"/") {
+			eligible = true
+			break
+		}
+	}
+	if !eligible {
+		return false, nil
+	}
+
+	// A queued path that has since been deleted cannot be indexed, so a jump
+	// would only move an unrunnable item to the front.
+	if _, err := os.Stat(path); err != nil {
+		return false, nil
+	}
+
+	if _, err := ix.Admit(path); err != nil {
+		return false, err
+	}
+
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return false, err
+	}
+	queue.prioritise(path, "priority")
+	if err := writeQueue(ix.cfg.QueuePath, queue); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Position reports the 1-based place of path in the queue. The second result
+// is false when the path is not queued, which is the difference between "waiting
+// at position 12" and "not queued at all".
+func (ix *Indexer) Position(path string) (int, bool) {
+	path = strings.TrimRight(path, "/")
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return 0, false
+	}
+	idx := queue.index(path)
+	if idx < 0 {
+		return 0, false
+	}
+	return idx + 1, true
+}
+
+// Queue returns a copy of the pending passes, head first.
+func (ix *Indexer) Queue() []QueueItem {
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return nil
+	}
+	return slices.Clone(queue.Items)
+}
+
 // Status is the operator-facing view of the indexer.
 type Status struct {
 	Workspace string

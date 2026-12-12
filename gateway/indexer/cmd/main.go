@@ -86,11 +86,9 @@ func main() {
 	log.Printf("indexer: stopped")
 }
 
-// serve exposes status and the on-request admission endpoint.
-//
-// These are for a human or a script on the same machine, never a public
-// surface, so the listener is loopback-only by construction.
-func serve(cfg indexer.Config, ix *indexer.Indexer, ctx context.Context) {
+// newMux wires the operator endpoints. It is separate from serve so the routes
+// can be exercised without binding the loopback port.
+func newMux(ix *indexer.Indexer) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
@@ -120,6 +118,11 @@ func serve(cfg indexer.Config, ix *indexer.Indexer, ctx context.Context) {
 		}
 		if s.LastError != "" {
 			out["last_error"] = s.LastError
+		}
+		if path := strings.TrimSpace(r.URL.Query().Get("path")); path != "" {
+			if pos, ok := ix.Position(path); ok {
+				out["position"] = pos
+			}
 		}
 		writeJSON(w, http.StatusOK, out)
 	})
@@ -161,6 +164,74 @@ func serve(cfg indexer.Config, ix *indexer.Indexer, ctx context.Context) {
 			"note":     "indexed on the next reconcile",
 		})
 	})
+
+	// POST /priority?path= moves a repository to the head of the queue, so a
+	// human who needs a checkout searchable now does not wait behind a
+	// background sweep that is hundreds of projects deep.
+	mux.HandleFunc("/priority", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+			return
+		}
+		path := strings.TrimSpace(r.URL.Query().Get("path"))
+		if path == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path is required"})
+			return
+		}
+		queued, err := ix.Prioritise(path)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if !queued {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "path is not under a configured root",
+			})
+			return
+		}
+		position := 1
+		if pos, ok := ix.Position(path); ok {
+			position = pos
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"priority": path,
+			"action":   "queued",
+			"position": position,
+		})
+	})
+
+	// GET /queue reports the ordered pending passes, so an operator can see
+	// what is ahead of the repository they care about.
+	mux.HandleFunc("/queue", func(w http.ResponseWriter, r *http.Request) {
+		s := ix.Status()
+		items := ix.Queue()
+		type itemJSON struct {
+			Position int    `json:"position"`
+			Path     string `json:"path"`
+			Reason   string `json:"reason"`
+			Attempts int    `json:"attempts"`
+		}
+		out := make([]itemJSON, 0, len(items))
+		for n, it := range items {
+			out = append(out, itemJSON{Position: n + 1, Path: it.Path,
+				Reason: it.Reason, Attempts: it.Attempts})
+		}
+		body := map[string]any{"depth": len(items), "items": out}
+		if s.Current != "" {
+			body["current"] = s.Current
+		}
+		writeJSON(w, http.StatusOK, body)
+	})
+
+	return mux
+}
+
+// serve exposes status and the on-request admission endpoint.
+//
+// These are for a human or a script on the same machine, never a public
+// surface, so the listener is loopback-only by construction.
+func serve(cfg indexer.Config, ix *indexer.Indexer, ctx context.Context) {
+	mux := newMux(ix)
 
 	srv := &http.Server{Addr: "127.0.0.1:11437", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
