@@ -236,7 +236,7 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 		// Do not defer the in-memory copy and write it back: the pass ran for
 		// minutes and a priority jump may have landed on disk while it did.
 		// Replaying this one outcome on a fresh read keeps that jump.
-		if writeErr := ix.applyPassOutcomeLocked(passOutcome{
+		if _, writeErr := ix.applyPassOutcomeLocked(passOutcome{
 			deferPath: item.Path, deferErr: err,
 		}); writeErr != nil {
 			return res, fmt.Errorf("pass failed (%v); persist its retry: %w", err, writeErr)
@@ -256,11 +256,12 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 	}
 	// Same window as the failure path: replay only this removal onto a fresh
 	// read, so a jump made during the pass survives and the item is not re-added.
-	if err := ix.applyPassOutcomeLocked(passOutcome{removePath: item.Path}); err != nil {
+	// The depth comes back from that read, so it counts the jump.
+	depth, err := ix.applyPassOutcomeLocked(passOutcome{removePath: item.Path})
+	if err != nil {
 		return res, fmt.Errorf("remove completed pass from queue: %w", err)
 	}
-	queue.remove(item.Path)
-	res.QueueDepth = len(queue.Items)
+	res.QueueDepth = depth
 	res.Indexed = true
 	res.PassIndexed = item.Path
 	return res, nil
@@ -438,14 +439,27 @@ func (ix *Indexer) checkPrioritisable(path string) (repoEligibility, error) {
 
 	// A nested repository is covered by its parent: Discover skips descending
 	// into a repository it has found, so this path is never returned either.
-	parent := filepath.Dir(cleaned)
+	//
+	// The walk includes the ROOT itself, not just the directories between it and
+	// the target. When a configured root is itself a checkout, Discover's very
+	// first walk entry is the root, which registers and SkipDirs it - so anything
+	// below is never discovered. Stopping the walk one level short of the root
+	// accepted exactly that case: queued at the head with a 200, deleted by the
+	// next reconcile, and never re-queued (only discovered repos are enqueued).
+	// Sorting a repository below its own root's checkout is still allowed.
 	for _, r := range ix.cfg.Roots {
 		rootPath := filepath.Clean(r.Path)
-		for parent != rootPath && parent != filepath.Dir(parent) {
+		if cleaned == rootPath {
+			continue
+		}
+		for parent := filepath.Dir(cleaned); ; parent = filepath.Dir(parent) {
 			if _, statErr := os.Stat(filepath.Join(parent, ".git")); statErr == nil {
 				return nestedInRepository, nil
 			}
-			parent = filepath.Dir(parent)
+			// Stop after testing the root, and never loop at the filesystem root.
+			if parent == rootPath || parent == filepath.Dir(parent) {
+				break
+			}
 		}
 	}
 	return eligible, nil
@@ -478,14 +492,17 @@ type passOutcome struct {
 }
 
 // applyPassOutcomeLocked re-reads the queue under queueMu, applies the pass
-// outcome, and writes it back.
-func (ix *Indexer) applyPassOutcomeLocked(out passOutcome) error {
+// outcome, and writes it back. It returns the resulting depth, read from the
+// file, so the caller reports the real queue length rather than the length of
+// the copy it read before the pass started (a jump landing mid-pass makes those
+// two different).
+func (ix *Indexer) applyPassOutcomeLocked(out passOutcome) (int, error) {
 	ix.queueMu.Lock()
 	defer ix.queueMu.Unlock()
 
 	q, err := readQueue(ix.cfg.QueuePath)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if out.removePath != "" {
 		q.remove(out.removePath)
@@ -493,7 +510,10 @@ func (ix *Indexer) applyPassOutcomeLocked(out passOutcome) error {
 	if out.deferPath != "" {
 		q.deferToTail(out.deferPath, out.deferErr, ix.cfg.MaxPassAttempts)
 	}
-	return writeQueue(ix.cfg.QueuePath, q)
+	if err := writeQueue(ix.cfg.QueuePath, q); err != nil {
+		return 0, err
+	}
+	return len(q.Items), nil
 }
 
 func (ix *Indexer) Prioritise(path string) (bool, error) {

@@ -285,3 +285,43 @@ func discoveredNever(ix *Indexer, path string) bool {
 	}
 	return true
 }
+
+// TestPrioritiseRefusesRepoNestedUnderARepeatedRoot covers the case where the
+// CONFIGURED ROOT is itself a checkout.
+//
+// Discover's walk visits the root first. If the root carries a .git, WalkDir
+// registers the root and SkipDirs immediately, so nothing inside it is ever
+// discovered. The nested-repository walk must therefore look at the root's own
+// .git too, not stop one level short of it. Stopping short queued an item at the
+// head that the next reconcile deleted and never re-queued - the caller was told
+// "position 1" and the repository was never indexed, with no way to notice.
+func TestPrioritiseRefusesRepoNestedUnderARepeatedRoot(t *testing.T) {
+	outer := t.TempDir()
+	mkRepo(t, outer) // the ROOT is itself a checkout
+	inner := filepath.Join(outer, "sub", "inner")
+	mkRepo(t, inner)
+
+	ix, _ := newTestIndexer(t, outer, ModeAuto)
+
+	// Section 1: the root itself is a repository, so it is prioritised like any
+	// other - this half guards against over-correcting the fix.
+	if queued, err := ix.Prioritise(outer); err != nil || !queued {
+		t.Fatalf("the root itself should be eligible: queued=%v err=%v", queued, err)
+	}
+
+	// Section 2: something inside it is not, whatever the depth.
+	for _, p := range []string{
+		filepath.Join(outer, "sub"),
+		inner,
+	} {
+		queued, err := ix.Prioritise(p)
+		if err != nil {
+			t.Fatalf("Prioritise(%s): %v", p, err)
+		}
+		if queued {
+			t.Fatalf("%s was queued, but the root is a checkout: Discover stops at "+
+				"the root so this is never discovered, and the next reconcile drops "+
+				"it without re-queueing", p)
+		}
+	}
+}
