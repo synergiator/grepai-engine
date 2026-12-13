@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -33,6 +34,20 @@ type Indexer struct {
 	// made /status hang for exactly as long as the operation an operator most
 	// wants to observe, which reads as a broken service at the worst moment.
 	stateMu sync.Mutex
+
+	// queueMu guards the queue file. It is held only for the read-modify-write
+	// itself (microseconds), and must not be confused with mu.
+	//
+	// A reconcile reads the queue, then spends minutes indexing before writing
+	// it back. A prioritise that edited the file in that window was overwritten
+	// when the reconcile flushed its stale copy: the operator was told
+	// "position 1" and lost the jump on the next pass. Holding queueMu for the
+	// short edit, and re-reading the queue under it before every reconcile
+	// write, is what makes a concurrent jump durable.
+	//
+	// Lock order everywhere is mu -> queueMu. Nothing takes queueMu then mu, so
+	// this cannot deadlock. queueMu must never be held across a pass.
+	queueMu sync.Mutex
 
 	lastErr error
 	lastRun time.Time
@@ -162,8 +177,32 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 		}
 	}
 	// Persist ranks before starting a pass so a shutdown can't lose pending work.
+	//
+	// This write is a full-file replace, so it must interlock with Prioritise:
+	// the queue above was read before the delete/enqueue work, and a jump that
+	// landed in that window would otherwise be clobbered by this write. The
+	// window is short (no pass has run yet) but it is real, so take queueMu
+	// rather than argue about the odds.
 	if queueChanged {
-		if err := writeQueue(ix.cfg.QueuePath, queue); err != nil {
+		ix.queueMu.Lock()
+		queue, err = readQueue(ix.cfg.QueuePath)
+		if err == nil {
+			// Re-derive the same edits against the fresh read: drop queued
+			// entries that are no longer admitted, then admit anything not yet
+			// indexed. This keeps a jump that landed in the window.
+			queue.Items = slices.DeleteFunc(queue.Items, func(item QueueItem) bool {
+				_, ok := admitted[item.Path]
+				return !ok
+			})
+			for _, repo := range repos {
+				if _, ok := indexed[repo.Path]; !ok {
+					queue.enqueue(repo.Path, "discover")
+				}
+			}
+			err = writeQueue(ix.cfg.QueuePath, queue)
+		}
+		ix.queueMu.Unlock()
+		if err != nil {
 			return res, fmt.Errorf("persist pending index passes: %w", err)
 		}
 	}
@@ -194,10 +233,15 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 			return res, ctx.Err()
 		}
 		res.PassFailed = item.Path
-		queue.deferToTail(item.Path, err, ix.cfg.MaxPassAttempts)
-		if writeErr := writeQueue(ix.cfg.QueuePath, queue); writeErr != nil {
+		// Do not defer the in-memory copy and write it back: the pass ran for
+		// minutes and a priority jump may have landed on disk while it did.
+		// Replaying this one outcome on a fresh read keeps that jump.
+		if _, writeErr := ix.applyPassOutcomeLocked(passOutcome{
+			deferPath: item.Path, deferErr: err,
+		}); writeErr != nil {
 			return res, fmt.Errorf("pass failed (%v); persist its retry: %w", err, writeErr)
 		}
+		queue.deferToTail(item.Path, err, ix.cfg.MaxPassAttempts)
 		return res, fmt.Errorf("index %s: %w", item.Path, err)
 	}
 
@@ -210,11 +254,14 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 			return res, fmt.Errorf("record workspace completion: %w", err)
 		}
 	}
-	queue.remove(item.Path)
-	if err := writeQueue(ix.cfg.QueuePath, queue); err != nil {
+	// Same window as the failure path: replay only this removal onto a fresh
+	// read, so a jump made during the pass survives and the item is not re-added.
+	// The depth comes back from that read, so it counts the jump.
+	depth, err := ix.applyPassOutcomeLocked(passOutcome{removePath: item.Path})
+	if err != nil {
 		return res, fmt.Errorf("remove completed pass from queue: %w", err)
 	}
-	res.QueueDepth = len(queue.Items)
+	res.QueueDepth = depth
 	res.Indexed = true
 	res.PassIndexed = item.Path
 	return res, nil
@@ -290,6 +337,341 @@ func (ix *Indexer) Admit(path string) (bool, error) {
 	}
 	allow[path] = true
 	return true, writeAllowlist(ix.cfg.AllowlistPath, allow)
+}
+
+// repoEligibility is why a path cannot be prioritised, so the caller can say
+// which one it was. A single error string would force the HTTP layer to report
+// the wrong reason, which is exactly what it used to do: a path under a root but
+// deleted from disk was reported as "not under a configured root".
+type repoEligibility int
+
+const (
+	eligible repoEligibility = iota
+	notUnderRoot
+	notOnDisk
+	notARepository
+	inExcludedDir
+	nestedInRepository
+)
+
+func (e repoEligibility) String() string {
+	switch e {
+	case eligible:
+		return ""
+	case notUnderRoot:
+		return "path is not under a configured root"
+	case notOnDisk:
+		return "path does not exist on disk"
+	case notARepository:
+		return "path is not a git repository (no .git)"
+	case inExcludedDir:
+		return "path is inside an excluded directory"
+	case nestedInRepository:
+		return "path is nested inside another repository, which already covers it"
+	default:
+		return "path is not eligible for indexing"
+	}
+}
+
+// checkPrioritisable mirrors Discover's own rules for one path.
+//
+// Keeping this in step with Discover matters more than it looks. Discover only
+// returns directories carrying a .git that are not inside an excluded directory
+// and not nested inside a repository it already found. If Prioritise accepts
+// anything Discover will not return, the jump puts an item at the HEAD that the
+// next reconcile deletes before running it - the caller was told "indexed next",
+// the repository is never indexed, and the only trace is a log line.
+func (ix *Indexer) checkPrioritisable(path string) (repoEligibility, error) {
+	// Clean first. The root gate is a string prefix, so "/proj/x/../secrets"
+	// previously passed the "/proj/x/" prefix test while resolving outside the
+	// root entirely, and was then enqueued under a key Discover never produces.
+	cleaned := filepath.Clean(path)
+
+	underRoot := false
+	for _, r := range ix.cfg.Roots {
+		if cleaned+"/" == filepath.Clean(r.Path)+"/" ||
+			strings.HasPrefix(cleaned+"/", filepath.Clean(r.Path)+"/") {
+			underRoot = true
+			break
+		}
+	}
+	if !underRoot {
+		return notUnderRoot, nil
+	}
+
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		// Missing is a fact the caller reports, not a failure of the call.
+		return notOnDisk, nil
+	}
+	if !info.IsDir() {
+		return notARepository, nil
+	}
+
+	// Every path component between the root and the target must be nonzero,
+	// because Discover skips an excluded directory and its whole subtree - so a
+	// path whose own basename is `node_modules` is never reached either. One
+	// check over all components covers the target and its ancestors; a separate
+	// basename test would be dead weight that can drift from this one.
+	excluded := make(map[string]bool, len(ix.cfg.ExcludeDirs))
+	for _, d := range ix.cfg.ExcludeDirs {
+		excluded[d] = true
+	}
+	for _, r := range ix.cfg.Roots {
+		rel, relErr := filepath.Rel(filepath.Clean(r.Path), cleaned)
+		if relErr != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+			if excluded[part] {
+				return inExcludedDir, nil
+			}
+		}
+	}
+
+	repoMarker := filepath.Join(cleaned, ".git")
+	if _, statErr := os.Stat(repoMarker); statErr != nil {
+		// No .git, so Discover would never return this directory as a
+		// repository. It would still return an enclosing repository, so the
+		// honest answer is "this is not a repository", not "queued".
+		return notARepository, nil
+	}
+
+	// A nested repository is covered by its parent: Discover skips descending
+	// into a repository it has found, so this path is never returned either.
+	//
+	// The walk includes the ROOT itself, not just the directories between it and
+	// the target. When a configured root is itself a checkout, Discover's very
+	// first walk entry is the root, which registers and SkipDirs it - so anything
+	// below is never discovered. Stopping the walk one level short of the root
+	// accepted exactly that case: queued at the head with a 200, deleted by the
+	// next reconcile, and never re-queued (only discovered repos are enqueued).
+	// Sorting a repository below its own root's checkout is still allowed.
+	for _, r := range ix.cfg.Roots {
+		rootPath := filepath.Clean(r.Path)
+		if cleaned == rootPath {
+			continue
+		}
+		for parent := filepath.Dir(cleaned); ; parent = filepath.Dir(parent) {
+			if _, statErr := os.Stat(filepath.Join(parent, ".git")); statErr == nil {
+				return nestedInRepository, nil
+			}
+			// Stop after testing the root, and never loop at the filesystem root.
+			if parent == rootPath || parent == filepath.Dir(parent) {
+				break
+			}
+		}
+	}
+	return eligible, nil
+}
+
+// Prioritise moves a repository to the head of the index queue, admitting it
+// first when it is under a request-mode root.
+//
+// It reports whether the path is queued. Refusal returns (false, nil) with the
+// reason available from the eligibility check: "not eligible" is a fact the
+// caller must report, not a failure of the call, and conflating the two leaves
+// a human waiting on a request that can never be honoured.
+// passOutcome is what the one pass in flight did to the queue, replayed against
+// the file after the pass finishes.
+//
+// The pass reads the queue, then spends minutes indexing before writing back. A
+// priority jump made in that window is on disk but absent from the memory copy,
+// so writing the memory copy back deletes it: the operator is told "position 1"
+// and loses the jump on the next pass. Rather than merging two whole sets, which
+// has to decide whose ordering wins and gets deferToTail wrong, this records the
+// single mutation the pass performed and re-applies exactly that to a fresh read.
+// Everything else the file holds - the jump included - is left untouched.
+type passOutcome struct {
+	// removePath is deleted from the queue (a pass that succeeded).
+	removePath string
+	// deferPath is moved to the tail with an incremented attempt count (a pass
+	// that failed). Empty when the pass succeeded.
+	deferPath string
+	deferErr  error
+}
+
+// applyPassOutcomeLocked re-reads the queue under queueMu, applies the pass
+// outcome, and writes it back. It returns the resulting depth, read from the
+// file, so the caller reports the real queue length rather than the length of
+// the copy it read before the pass started (a jump landing mid-pass makes those
+// two different).
+func (ix *Indexer) applyPassOutcomeLocked(out passOutcome) (int, error) {
+	ix.queueMu.Lock()
+	defer ix.queueMu.Unlock()
+
+	q, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return 0, err
+	}
+	if out.removePath != "" {
+		q.remove(out.removePath)
+	}
+	if out.deferPath != "" {
+		q.deferToTail(out.deferPath, out.deferErr, ix.cfg.MaxPassAttempts)
+	}
+	if err := writeQueue(ix.cfg.QueuePath, q); err != nil {
+		return 0, err
+	}
+	return len(q.Items), nil
+}
+
+func (ix *Indexer) Prioritise(path string) (bool, error) {
+	path = filepath.Clean(path)
+
+	verdict, err := ix.checkPrioritisable(path)
+	if err != nil {
+		return false, err
+	}
+	if verdict != eligible {
+		return false, nil
+	}
+
+	if _, err := ix.Admit(path); err != nil {
+		return false, err
+	}
+
+	// queueMu, not mu: a reconcile holds mu for a whole pass (minutes), so
+	// taking it here would block the operator's jump for exactly as long as the
+	// operation they are trying to get ahead of. Lock order is mu -> queueMu
+	// everywhere, so this cannot deadlock.
+	ix.queueMu.Lock()
+	defer ix.queueMu.Unlock()
+
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return false, err
+	}
+	queue.prioritise(path, "priority")
+	if err := writeQueue(ix.cfg.QueuePath, queue); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Eligibility reports why a path cannot be prioritised, or "" when it can.
+// The HTTP layer uses this to name the real reason instead of guessing.
+func (ix *Indexer) Eligibility(path string) (string, error) {
+	verdict, err := ix.checkPrioritisable(filepath.Clean(path))
+	if err != nil {
+		return "", err
+	}
+	return verdict.String(), nil
+}
+
+// EnqueueEvent queues the pass for a repository a filesystem event was seen in.
+// It reports whether the repository was queued (or already was).
+//
+// It verifies the path rather than trusting the caller because this is the last
+// place that can refuse an item Reconcile would drop. Reconcile deletes any
+// queued path Discover does not return, so queueing a container directory, a
+// nested checkout, an excluded path, or a repository under a request root that
+// was never asked for produces an item that is accepted here and silently
+// discarded moments later: the queue looks healthy, the repository is never
+// indexed, and the only trace is a log line.
+//
+// It deliberately does NOT take ix.mu. That lock is held for a whole pass, which
+// lasts minutes; the watcher would sit blocked for the length of the very work
+// it is trying to add to, and the burst of events behind it would be lost. The
+// only state to serialise is the queue file, and that is queueMu - the same
+// interlock Prioritise uses, in the same lock order (mu -> queueMu).
+//
+// An event is background news and must not displace a human's jump, so it uses
+// enqueue: an already-queued repository keeps its position and its attempt
+// count.
+func (ix *Indexer) EnqueueEvent(path string) (bool, error) {
+	path = filepath.Clean(path)
+
+	verdict, err := ix.checkPrioritisable(path)
+	if err != nil {
+		return false, err
+	}
+	if verdict != eligible {
+		log.Printf("indexer: not queueing event for %s: %s", path, verdict)
+		return false, nil
+	}
+	admitted, err := ix.admits(path)
+	if err != nil {
+		return false, err
+	}
+	if !admitted {
+		// A request root admits nothing by a repository appearing, and a burst
+		// of events is not a request: queueing one would be deleted by the very
+		// next reconcile.
+		return false, nil
+	}
+
+	ix.queueMu.Lock()
+	defer ix.queueMu.Unlock()
+
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return false, err
+	}
+	if !queue.enqueue(path, "event") {
+		// Already queued, at whatever rank it holds.
+		return true, nil
+	}
+	if err := writeQueue(ix.cfg.QueuePath, queue); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// admits reports whether Discover would return this repository: it is under an
+// auto root, or under a request root and on the allowlist.
+//
+// This is Discover's own admission filter, and keeping it here matters for the
+// same reason checkPrioritisable mirrors the walk rules: anything this call
+// accepts and Discover rejects is queued and then deleted, which reads as a
+// healthy queue and an index that never advances.
+func (ix *Indexer) admits(path string) (bool, error) {
+	var requestUnder bool
+	for _, r := range ix.cfg.Roots {
+		root := filepath.Clean(r.Path)
+		if path != root && !strings.HasPrefix(path, root+string(filepath.Separator)) {
+			continue
+		}
+		if r.Mode == ModeAuto {
+			return true, nil
+		}
+		requestUnder = true
+	}
+	if !requestUnder {
+		// checkPrioritisable already proved it is under some root; reaching here
+		// means the roots moved underneath the call.
+		return false, nil
+	}
+	allow, err := readAllowlist(ix.cfg.AllowlistPath)
+	if err != nil {
+		return false, err
+	}
+	return allow[path], nil
+}
+
+// Position reports the 1-based place of path in the queue. The second result
+// is false when the path is not queued, which is the difference between "waiting
+// at position 12" and "not queued at all".
+func (ix *Indexer) Position(path string) (int, bool) {
+	path = strings.TrimRight(path, "/")
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return 0, false
+	}
+	idx := queue.index(path)
+	if idx < 0 {
+		return 0, false
+	}
+	return idx + 1, true
+}
+
+// Queue returns a copy of the pending passes, head first.
+func (ix *Indexer) Queue() []QueueItem {
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return nil
+	}
+	return slices.Clone(queue.Items)
 }
 
 // Status is the operator-facing view of the indexer.

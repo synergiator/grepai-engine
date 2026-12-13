@@ -27,6 +27,7 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
 grepai="$root/grepai"
 threshold="${GREPAI_CTX_THRESHOLD:-0.52}"
+status_url="${GREPAI_INDEXER_URL:-http://127.0.0.1:11437}"
 limit=10
 
 usage() {
@@ -210,10 +211,39 @@ case "$state" in
     exit 6
     ;;
   admitted)
+    # The position is the difference between "waiting, could be hours" and
+    # "waiting, you are next". Ask the indexer rather than guessing, and stay
+    # silent when it cannot be reached: this branch must still explain itself.
+    position=""
+    if command -v docker >/dev/null 2>&1; then
+      queue_raw="$(docker exec "$container" curl -s "$status_url/queue" 2>/dev/null || true)"
+      if [[ -n "$queue_raw" ]]; then
+        position="$(printf '%s' "$queue_raw" | python3 -c '
+import json, sys
+path = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for it in d.get("items") or []:
+    if it.get("path") == path:
+        print(it.get("position", ""))
+        break
+' "$(pwd)" 2>/dev/null || true)"
+      fi
+    fi
+
     cat >&2 <<EOF
 grepai-ctx: this checkout is queued for indexing, not indexed yet.
 
   path  $(pwd)
+EOF
+    if [[ -n "$position" ]]; then
+      cat >&2 <<EOF
+  position ${position} in the queue (about the next ${position} pass(es))
+EOF
+    fi
+    cat >&2 <<EOF
 
 It was admitted on request, so no action is needed - the workspace backfill
 will pick it up. Searching now would answer from an empty index and look like
@@ -222,6 +252,22 @@ will pick it up. Searching now would answer from an empty index and look like
   grepai-ws status     see backfill progress
   grepai-ws state .    re-check this checkout
 EOF
+    # Offer the jump only to a human. An agent calling this has no terminal, and
+    # a read on a non-TTY would block it forever - so the prompt is gated on
+    # [[ -t 0 ]] and the default is No.
+    if [[ -t 0 ]] && [[ -n "$position" ]] && (( position > 1 )); then
+      printf 'Move this checkout to the front of the queue? [y/N] ' >&2
+      read -r reply || reply=""
+      case "${reply:-}" in
+        y|Y|yes|YES)
+          if "${0%/*}/grepai-ws" priority "$(pwd)" >&2; then
+            echo "moved: the next pass will index this checkout" >&2
+          else
+            echo "could not move it; 'grepai-ws priority PATH' reports why" >&2
+          fi ;;
+        *) echo "left in place." >&2 ;;
+      esac
+    fi
     exit 9
     ;;
   unindexed|missing)

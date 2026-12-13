@@ -9,12 +9,22 @@ import (
 )
 
 // waitForSignal reports whether an event arrives within d.
-func waitForSignal(ch <-chan struct{}, d time.Duration) bool {
+func waitForSignal(ch <-chan string, d time.Duration) bool {
 	select {
 	case <-ch:
 		return true
 	case <-time.After(d):
 		return false
+	}
+}
+
+// waitForRepo returns the next event's repository attribution within d.
+func waitForRepo(ch <-chan string, d time.Duration) (string, bool) {
+	select {
+	case repo := <-ch:
+		return repo, true
+	case <-time.After(d):
+		return "", false
 	}
 }
 
