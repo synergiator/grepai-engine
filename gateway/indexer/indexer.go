@@ -559,6 +559,96 @@ func (ix *Indexer) Eligibility(path string) (string, error) {
 	return verdict.String(), nil
 }
 
+// EnqueueEvent queues the pass for a repository a filesystem event was seen in.
+// It reports whether the repository was queued (or already was).
+//
+// It verifies the path rather than trusting the caller because this is the last
+// place that can refuse an item Reconcile would drop. Reconcile deletes any
+// queued path Discover does not return, so queueing a container directory, a
+// nested checkout, an excluded path, or a repository under a request root that
+// was never asked for produces an item that is accepted here and silently
+// discarded moments later: the queue looks healthy, the repository is never
+// indexed, and the only trace is a log line.
+//
+// It deliberately does NOT take ix.mu. That lock is held for a whole pass, which
+// lasts minutes; the watcher would sit blocked for the length of the very work
+// it is trying to add to, and the burst of events behind it would be lost. The
+// only state to serialise is the queue file, and that is queueMu - the same
+// interlock Prioritise uses, in the same lock order (mu -> queueMu).
+//
+// An event is background news and must not displace a human's jump, so it uses
+// enqueue: an already-queued repository keeps its position and its attempt
+// count.
+func (ix *Indexer) EnqueueEvent(path string) (bool, error) {
+	path = filepath.Clean(path)
+
+	verdict, err := ix.checkPrioritisable(path)
+	if err != nil {
+		return false, err
+	}
+	if verdict != eligible {
+		log.Printf("indexer: not queueing event for %s: %s", path, verdict)
+		return false, nil
+	}
+	admitted, err := ix.admits(path)
+	if err != nil {
+		return false, err
+	}
+	if !admitted {
+		// A request root admits nothing by a repository appearing, and a burst
+		// of events is not a request: queueing one would be deleted by the very
+		// next reconcile.
+		return false, nil
+	}
+
+	ix.queueMu.Lock()
+	defer ix.queueMu.Unlock()
+
+	queue, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		return false, err
+	}
+	if !queue.enqueue(path, "event") {
+		// Already queued, at whatever rank it holds.
+		return true, nil
+	}
+	if err := writeQueue(ix.cfg.QueuePath, queue); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// admits reports whether Discover would return this repository: it is under an
+// auto root, or under a request root and on the allowlist.
+//
+// This is Discover's own admission filter, and keeping it here matters for the
+// same reason checkPrioritisable mirrors the walk rules: anything this call
+// accepts and Discover rejects is queued and then deleted, which reads as a
+// healthy queue and an index that never advances.
+func (ix *Indexer) admits(path string) (bool, error) {
+	var requestUnder bool
+	for _, r := range ix.cfg.Roots {
+		root := filepath.Clean(r.Path)
+		if path != root && !strings.HasPrefix(path, root+string(filepath.Separator)) {
+			continue
+		}
+		if r.Mode == ModeAuto {
+			return true, nil
+		}
+		requestUnder = true
+	}
+	if !requestUnder {
+		// checkPrioritisable already proved it is under some root; reaching here
+		// means the roots moved underneath the call.
+		return false, nil
+	}
+	allow, err := readAllowlist(ix.cfg.AllowlistPath)
+	if err != nil {
+		return false, err
+	}
+	return allow[path], nil
+}
+
 // Position reports the 1-based place of path in the queue. The second result
 // is false when the path is not queued, which is the difference between "waiting
 // at position 12" and "not queued at all".

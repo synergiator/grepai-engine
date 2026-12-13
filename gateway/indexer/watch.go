@@ -5,13 +5,14 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
 )
 
 // Watcher emits a signal when something under a root suggests a repository may
-// have appeared or disappeared.
+// have appeared, disappeared, or changed.
 //
 // It deliberately does far less than a real file watcher: it watches each
 // root's directories for directory-level create/move/delete events and never
@@ -20,15 +21,49 @@ import (
 // git at all, and means a missed event degrades to "noticed at the next
 // periodic reconcile" rather than "never indexed".
 type Watcher struct {
-	roots  []string
+	roots []string
 	// fdMu guards fd alone. Close runs from the service's shutdown path while
 	// Loop may be inside a read, so the descriptor must not be read and
 	// written concurrently.
-	fdMu   sync.Mutex
-	fd     int
-	wds    map[int]string
-	mu     sync.Mutex
-	signal chan struct{}
+	fdMu sync.Mutex
+	fd   int
+	wds  map[int]string
+	mu   sync.Mutex
+	// repos is the set of repository roots seen by the initial walk. Attribution
+	// needs them: the watch set stops AT each repository root, so an event's
+	// directory is one of these or a directory that contains none.
+	repos map[string]bool
+	// signal carries the repository root that changed, or "" when the change
+	// cannot be attributed to one. The channel holds a single slot: a burst
+	// collapses into one reconcile, so the payload is only ever a hint about
+	// which pass to enqueue, never the reconcile's own trigger.
+	signal chan string
+}
+
+// repoRootOf returns the longest candidate that contains dir, or "" when none
+// does.
+//
+// Longest, not first, because repositories nest: a worktree, a submodule and a
+// checkout inside a checkout are all real, and attributing a change to the
+// enclosing repository would enqueue a pass for the wrong project while the one
+// that actually changed waits for the periodic reconcile.
+//
+// Containment is by path segment. A plain string prefix would put
+// "/proj/repos/app-two" inside "/proj/repos/app" and enqueue a repository that
+// did not change.
+func repoRootOf(candidates []string, dir string) string {
+	dir = filepath.Clean(dir)
+	best := ""
+	for _, c := range candidates {
+		root := filepath.Clean(c)
+		if root != dir && !strings.HasPrefix(dir, root+string(filepath.Separator)) {
+			continue
+		}
+		if len(root) > len(best) {
+			best = root
+		}
+	}
+	return best
 }
 
 // descriptor returns the inotify fd, or -1 once closed.
@@ -61,7 +96,10 @@ func NewWatcher(roots []string, exclude []string) (*Watcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("inotify_init1: %w", err)
 	}
-	w := &Watcher{roots: roots, fd: fd, wds: map[int]string{}, signal: make(chan struct{}, 1)}
+	w := &Watcher{
+		roots: roots, fd: fd, wds: map[int]string{}, repos: map[string]bool{},
+		signal: make(chan string, 1),
+	}
 
 	excluded := make(map[string]bool, len(exclude))
 	for _, d := range exclude {
@@ -83,6 +121,9 @@ func NewWatcher(roots []string, exclude []string) (*Watcher, error) {
 			// is noticed, but it is not descended into: its internals are the
 			// reconcile's business, not the event path's.
 			if _, statErr := os.Stat(filepath.Join(path, ".git")); statErr == nil {
+				w.mu.Lock()
+				w.repos[path] = true
+				w.mu.Unlock()
 				w.addWatch(fd, path, &skipped)
 				return filepath.SkipDir
 			}
@@ -99,8 +140,9 @@ func NewWatcher(roots []string, exclude []string) (*Watcher, error) {
 
 	w.mu.Lock()
 	n := len(w.wds)
+	repos := len(w.repos)
 	w.mu.Unlock()
-	log.Printf("indexer: watching %d directories under %v", n, roots)
+	log.Printf("indexer: watching %d directories and %d repositories under %v", n, repos, roots)
 	return w, nil
 }
 
@@ -117,10 +159,12 @@ func (w *Watcher) addWatch(fd int, path string, skipped *int) {
 	w.mu.Unlock()
 }
 
-// Events returns the channel a reconcile loop selects on. It is buffered with
-// one slot and never blocks: a burst collapses into a single reconcile, which
-// is what the debounce in the loop is for.
-func (w *Watcher) Events() <-chan struct{} { return w.signal }
+// Events returns the channel a reconcile loop selects on. Each value is the
+// repository root the change happened in, or "" when it could not be attributed
+// to one. The channel is buffered with one slot and never blocks: a burst
+// collapses into a single reconcile, which is what the debounce in the loop is
+// for.
+func (w *Watcher) Events() <-chan string { return w.signal }
 
 // Loop consumes inotify events until ctx is cancelled.
 func (w *Watcher) Loop(done <-chan struct{}) {
@@ -193,7 +237,24 @@ func (w *Watcher) consume(buf []byte) {
 					w.watchNewDir(filepath.Join(parent, name))
 				}
 			}
-			w.notify()
+			// Attribute the event to the repository it happened in. The watch
+			// set stops at each repository root, so the watched directory is
+			// either the repository itself or a directory that contains one;
+			// in the second case the new directory is what may have become a
+			// repository.
+			w.mu.Lock()
+			watched := w.wds[int(ev.Wd)]
+			candidates := make([]string, 0, len(w.repos))
+			for repo := range w.repos {
+				candidates = append(candidates, repo)
+			}
+			w.mu.Unlock()
+
+			changed := watched
+			if name != "" {
+				changed = filepath.Join(watched, name)
+			}
+			w.notify(repoRootOf(candidates, changed))
 		}
 		offset += headerSize + nameLen
 	}
@@ -219,10 +280,45 @@ func (w *Watcher) watchNewDir(path string) {
 	w.mu.Unlock()
 }
 
-func (w *Watcher) notify() {
+// notify collapses a burst into at most one pending signal, keeping the most
+// useful attribution available.
+//
+// The one-slot channel is what stops a checkout's hundreds of events from
+// queueing hundreds of reconciles, so coalescing has to choose which of the
+// collapsed events it reports. An attributed signal beats an unattributed one,
+// because attribution is the only thing that lets the reconcile enqueue the
+// right pass; among attributed signals the first wins, since a burst is normally
+// one change to one repository and the others are picked up by their next event
+// or the periodic reconcile.
+//
+// Drain-then-replace needs no lock: notify runs only from the watcher's single
+// event goroutine.
+func (w *Watcher) notify(repo string) {
 	select {
-	case w.signal <- struct{}{}:
-	default: // already pending; one reconcile covers all of it
+	case w.signal <- repo:
+		return
+	default:
+	}
+	if repo == "" {
+		// An unattributed event cannot improve on what is already pending.
+		return
+	}
+	// The slot holds a value. Upgrade it when it names no repository.
+	select {
+	case prev := <-w.signal:
+		if prev == "" {
+			prev = repo
+		}
+		select {
+		case w.signal <- prev:
+		default:
+		}
+	default:
+		// The consumer drained the slot between the two selects.
+		select {
+		case w.signal <- repo:
+		default:
+		}
 	}
 }
 

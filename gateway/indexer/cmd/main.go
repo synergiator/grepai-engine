@@ -66,7 +66,19 @@ func main() {
 					select {
 					case <-ctx.Done():
 						return
-					case <-watcher.Events():
+					case repo := <-watcher.Events():
+						// The event names the repository that changed, when it
+						// could be attributed. Queueing that pass is what turns
+						// a file event into "index this repository soon" instead
+						// of "walk every root and find out", but the trigger is
+						// fired either way: an unattributed event is how a
+						// repository appearing or vanishing is noticed, and the
+						// reconcile is what confirms it.
+						if repo != "" {
+							if _, err := ix.EnqueueEvent(repo); err != nil {
+								log.Printf("indexer: queue event for %s: %v", repo, err)
+							}
+						}
 						select {
 						case trigger <- struct{}{}:
 						default:
