@@ -218,13 +218,111 @@ mutate indexer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
 old="""	ix.stateMu.Lock()
-	lastRun, lastErr, current := ix.lastRun, ix.lastErr, ix.current
+	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution
 	ix.stateMu.Unlock()"""
 assert old in t, "state read not found"
 open(p,"w").write(t.replace(old,"""	ix.mu.Lock()
-	lastRun, lastErr, current := ix.lastRun, ix.lastErr, ix.current
+	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution
 	ix.mu.Unlock()"""))
 ' TestStatusAnswersDuringAReconcile "status blocks on the reconcile lock"
+
+# --- pass attribution (sysagents-8j5) --------------------------------------
+#
+# The criterion was rewritten from "abort on a mixed run" to "record and report
+# a mixed pass", because the grepai client sends no run identifier and both
+# providers measure cosine 0.999999 - a mixed index is safe, an UNRECORDED one
+# is not. These mutants are the ways that record can silently lie.
+
+# The pass is the unit being attributed, so the counters must be DIFFED across
+# it. Reporting the cumulative totals instead would describe the process, not
+# the pass, and would make every pass look like the whole day's traffic.
+mutate attribution.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	return PassAttribution{Known: true, Providers: delta}"""
+assert old in t, "attribution delta not found"
+open(p,"w").write(t.replace(old,"""	return PassAttribution{Known: true, Providers: after}"""))
+' TestPassRecordsWhichProviderServedIt "attribution reports the cumulative totals, not the pass"
+
+# A splice is the whole point: more than one provider serving one pass. If
+# Mixed() says "any provider served something", every pass is mixed and the
+# flag carries no information.
+mutate attribution.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	return served > 1"""
+assert old in t, "mixed threshold not found"
+open(p,"w").write(t.replace(old,"""	return served > 0"""))
+' TestSingleProviderPassIsNotMixed "attribution flags every pass as mixed"
+
+# A counter that went backwards means the adapter restarted mid-pass, so the
+# two scrapes describe different processes. Clamping instead of reporting
+# UNKNOWN launders a restart into a clean, plausible-looking number.
+mutate attribution.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		if d < 0 {
+			return PassAttribution{Known: false}
+		}"""
+assert old in t, "backwards-counter guard not found"
+open(p,"w").write(t.replace(old,"""		if d < 0 {
+			d = 0
+		}"""))
+' TestAttributionIsUnknownWhenTheAdapterRestartsMidPass "adapter restart mid-pass reported as a clean number"
+
+# Attribution is an observation. Promoting a failed scrape to a pass failure
+# throws away a correctly built index because a metrics read did not answer.
+mutate indexer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	if addrErr == nil {
+		if after, scrapeErr := scrapeProviders(ctx, scrapeClient, metricsAddr); scrapeErr == nil {
+			res.Attribution = attributePass(countsBefore, after)
+		}
+	}"""
+assert old in t, "best-effort scrape not found"
+open(p,"w").write(t.replace(old,"""	if after, scrapeErr := scrapeProviders(ctx, scrapeClient, metricsAddr); scrapeErr == nil {
+		res.Attribution = attributePass(countsBefore, after)
+	} else {
+		return res, scrapeErr
+	}"""))
+' TestAttributionScrapeFailureDoesNotFailAPass "a failed attribution scrape fails the pass"
+
+# Recording an attribution nothing can read is the same as not recording it:
+# the operator asks /status and the splice is invisible.
+mutate indexer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		Attribution: attribution,"""
+assert old in t, "status attribution field not found"
+open(p,"w").write(t.replace(old,"""		Attribution: PassAttribution{},"""))
+' TestStatusReportsTheLastPassAttribution "status drops the recorded attribution"
+
+# A no-op reconcile says nothing about providers. Wiping the record there turns
+# a known mixed index into an unknown one on the next idle tick.
+mutate indexer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		if res.Indexed {
+			ix.setRunStateAttribution(res.Attribution)
+		}"""
+assert old in t, "did-a-pass-run guard not found"
+open(p,"w").write(t.replace(old,"""		ix.setRunStateAttribution(res.Attribution)"""))
+' TestNoOpReconcilePreservesTheLastAttribution "a no-op reconcile erases the last attribution"
+
+# The log is how a running indexer reports a splice to whoever reads it. Only
+# logging the measured case hides exactly the "could not measure" case.
+mutate indexer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	if !res.Attribution.Known {
+		return " attribution=unknown"
+	}"""
+assert old in t, "unknown log branch not found"
+open(p,"w").write(t.replace(old,"""	if !res.Attribution.Known {
+		return ""
+	}"""))
+' TestAttributionLogFieldReportsUnknown "the log omits the unmeasured pass"
 
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)" >&2

@@ -131,6 +131,19 @@ func newMux(ix *indexer.Indexer) *http.ServeMux {
 		if s.LastError != "" {
 			out["last_error"] = s.LastError
 		}
+		// Attribution answers "was this index assembled from more than one
+		// provider". Known=false is reported explicitly: an unmeasured split
+		// and a clean single-provider pass look identical otherwise, and only
+		// one of them is good news.
+		if s.Attribution.Known {
+			out["attribution"] = map[string]any{
+				"providers": s.Attribution.Providers,
+				"mixed":     s.Attribution.Mixed(),
+				"total":     s.Attribution.Total(),
+			}
+		} else if !s.LastRun.IsZero() {
+			out["attribution"] = map[string]any{"known": false}
+		}
 		if path := strings.TrimSpace(r.URL.Query().Get("path")); path != "" {
 			if pos, ok := ix.Position(path); ok {
 				out["position"] = pos

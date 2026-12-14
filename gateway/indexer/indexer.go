@@ -52,6 +52,10 @@ type Indexer struct {
 	lastErr error
 	lastRun time.Time
 	current string
+	// attribution is the provider split of the pass just finished, kept so the
+	// status surface can answer "was this index assembled from more than one
+	// source" without re-reading the adapter.
+	attribution PassAttribution
 }
 
 // setRunState records the outcome of a reconcile under stateMu, so a status
@@ -65,6 +69,13 @@ func (ix *Indexer) setRunState(err error, current string) {
 		return
 	}
 	ix.lastRun = time.Now()
+}
+
+// setRunStateAttribution records the provider split of the pass that just ran.
+func (ix *Indexer) setRunStateAttribution(a PassAttribution) {
+	ix.stateMu.Lock()
+	defer ix.stateMu.Unlock()
+	ix.attribution = a
 }
 
 // New builds an indexer and resolves the grepai binary once, failing early if
@@ -95,13 +106,26 @@ type ReconcileResult struct {
 	QueueDepth  int
 	PassIndexed string
 	PassFailed  string
+	// Attribution is which provider served the pass just run, measured by
+	// diffing the adapter's cumulative counters around it. Unknown when no
+	// pass ran or the adapter could not be scraped.
+	Attribution PassAttribution
 }
 
 // Reconcile updates the search registry and runs at most one pending pass.
 func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr error) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	defer func() { ix.setRunState(runErr, "") }()
+	defer func() {
+		// A no-op reconcile says nothing about which provider served the last
+		// pass, so it must not erase that answer. Only an executed pass
+		// replaces the recorded attribution - including with "unknown" when it
+		// could not be measured, which is itself the finding.
+		if res.Indexed {
+			ix.setRunStateAttribution(res.Attribution)
+		}
+		ix.setRunState(runErr, "")
+	}()
 
 	allow, err := readAllowlist(ix.cfg.AllowlistPath)
 	if err != nil {
@@ -222,6 +246,19 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 		return res, err
 	}
 
+	// Bracket the pass with two reads of the adapter's cumulative counters so
+	// the difference describes THIS pass rather than the process lifetime.
+	//
+	// Best-effort on purpose: attribution is an observation, and a pass that
+	// built correctly must not be discarded because a metrics read failed. An
+	// unknown read is reported as unknown, never as "single provider".
+	var countsBefore providerCounts
+	metricsAddr, addrErr := metricsURL(ix.cfg.Embedder.Endpoint)
+	scrapeClient := attributionScrapeClient()
+	if addrErr == nil {
+		countsBefore, addrErr = scrapeProviders(ctx, scrapeClient, metricsAddr)
+	}
+
 	if err := ix.runPass(ctx, admitted[item.Path]); err != nil {
 		// A cancelled pass is a fault of the repository, not of the process.
 		// Before this distinction existed, a hung child produced no error at
@@ -264,6 +301,12 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 	res.QueueDepth = depth
 	res.Indexed = true
 	res.PassIndexed = item.Path
+
+	if addrErr == nil {
+		if after, scrapeErr := scrapeProviders(ctx, scrapeClient, metricsAddr); scrapeErr == nil {
+			res.Attribution = attributePass(countsBefore, after)
+		}
+	}
 	return res, nil
 }
 
@@ -688,6 +731,10 @@ type Status struct {
 	QueueDepth int
 	Interval   time.Duration
 	VectorSize int
+	// Attribution is the provider split of the most recent completed pass.
+	// Known is false when it could not be measured, which is deliberately
+	// distinct from a single-provider pass.
+	Attribution PassAttribution
 }
 
 func (ix *Indexer) Status() Status {
@@ -700,7 +747,7 @@ func (ix *Indexer) Status() Status {
 	queue, queueErr := readQueue(ix.cfg.QueuePath)
 
 	ix.stateMu.Lock()
-	lastRun, lastErr, current := ix.lastRun, ix.lastErr, ix.current
+	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution
 	ix.stateMu.Unlock()
 
 	s := Status{
@@ -710,8 +757,9 @@ func (ix *Indexer) Status() Status {
 		LastRun:    lastRun,
 		Indexing:   current != "",
 		Current:    current,
-		Interval:   ix.cfg.ReconcileInterval,
-		VectorSize: ix.cfg.VectorSize,
+		Interval:    ix.cfg.ReconcileInterval,
+		VectorSize:  ix.cfg.VectorSize,
+		Attribution: attribution,
 	}
 	if lastErr != nil {
 		s.LastError = lastErr.Error()
@@ -777,6 +825,34 @@ func (ix *Indexer) Run(ctx context.Context, trigger <-chan struct{}) {
 	}
 }
 
+// attributionLogField renders the pass attribution for the reconcile summary.
+// It prints on every completed pass, including "attribution=unknown": a mixed
+// index nobody logged is the failure this item exists to prevent, so logging
+// only the measured case would hide exactly that.
+func attributionLogField(res ReconcileResult) string {
+	if !res.Indexed {
+		return ""
+	}
+	if !res.Attribution.Known {
+		return " attribution=unknown"
+	}
+	var parts []string
+	for _, name := range sortedStrings(res.Attribution.Providers) {
+		parts = append(parts, fmt.Sprintf("%s:%d", name, res.Attribution.Providers[name]))
+	}
+	return fmt.Sprintf(" attribution={%s} mixed=%t", strings.Join(parts, ","), res.Attribution.Mixed())
+}
+
+// sortedStrings orders map keys so the log line is byte-stable across runs.
+func sortedStrings(m map[string]int64) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func (ix *Indexer) reconcileAndLog(ctx context.Context) bool {
 	res, err := ix.Reconcile(ctx)
 	if err != nil {
@@ -786,8 +862,9 @@ func (ix *Indexer) reconcileAndLog(ctx context.Context) bool {
 	if len(res.Added) == 0 && len(res.Removed) == 0 && !res.Indexed {
 		return false
 	}
-	log.Printf("indexer: %d projects, +%d -%d, indexed=%q queue=%d",
-		res.Admitted, len(res.Added), len(res.Removed), res.PassIndexed, res.QueueDepth)
+	log.Printf("indexer: %d projects, +%d -%d, indexed=%q queue=%d%s",
+		res.Admitted, len(res.Added), len(res.Removed), res.PassIndexed, res.QueueDepth,
+		attributionLogField(res))
 	for _, p := range res.Added {
 		log.Printf("indexer: added %s", p)
 	}
