@@ -61,6 +61,10 @@ type Config struct {
 	// rather than a special case that skips scheduling.
 	Pacer    PacerConfig
 	PacerTZ  string
+	// PacerFile is the config path the schedule was read from, kept so a SIGHUP
+	// can re-read the same file. Empty when the schedule came from the
+	// environment, which is also what makes "nothing to reload" detectable.
+	PacerFile string
 }
 
 // LoadConfig reads the adapter contract from the environment. getenv is
@@ -124,8 +128,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	// Pacing. The config file is the contract because a schedule is too
 	// structured for environment variables: it carries days, windows, a
-	// per-band ceiling and a target. A file also means SIGHUP can replace it
-	// without a container recreate.
+	// per-band ceiling and a target. SIGHUP re-reads it (see reloadLoop in
+	// adapter/cmd), so a band change never needs a container recreate.
 	cfg.PacerTZ = firstNonEmpty(getenv("ADAPTER_PACER_TZ"), "Europe/Berlin")
 	if path := getenv("ADAPTER_PACER_FILE"); path != "" {
 		fileCfg, found, err := LoadPacerFile(path)
@@ -137,6 +141,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 				return Config{}, fmt.Errorf("%s: %w", path, err)
 			}
 			cfg.Pacer = fileCfg
+			// Record the path: Reload re-reads exactly this file, and its
+			// presence is what distinguishes "reloadable" from "environment
+			// only" at runtime.
+			cfg.PacerFile = path
 		}
 	}
 	if cfg.Pacer.Mode == "" {

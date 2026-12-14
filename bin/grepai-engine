@@ -12,5 +12,28 @@ case "${1:-}" in
  status) exec docker ps --filter "name=^/${container}$" ;;
  logs) exec docker logs -f "$container" ;;
  metrics) exec docker exec "$container" curl -fsS http://127.0.0.1:11435/metrics ;;
- *) echo 'Usage: grepai-engine {start|stop|pull MODEL|status|logs|metrics}' >&2; exit 2 ;;
+ reload)
+  # Send SIGHUP to the ADAPTER, never to the container.
+  #
+  # supervisord is PID 1 and its own SIGHUP means "restart every program", so
+  # `docker kill --signal=HUP` would bounce ollama, the gateway and the indexer
+  # to change one schedule. supervisord is not new enough for `supervisorctl
+  # signal`, so the adapter child is addressed directly by exact process name:
+  # a substring match would also catch grepai-gateway or the indexer's grepai.
+  # `set -e` would abort on the failed command substitution before the message
+  # below could explain it, so the failure is absorbed here and reported instead.
+  pid=$(docker exec "$container" pgrep -x grepai-adapter 2>/dev/null | head -1) || pid=""
+  if [[ -z "${pid:-}" ]]; then
+    echo "grepai-engine: the adapter is not running in $container, so there is no pacer to reload" >&2
+    echo "  check: docker logs $container  (the adapter exits non-zero on bad provider config)" >&2
+    exit 1
+  fi
+  docker exec "$container" kill -HUP "$pid"
+  # The adapter logs its own verdict ("pacer config reloaded" or "reload
+  # rejected, keeping the running config: <cause>"). Point at the log rather
+  # than claiming success the wrapper cannot see.
+  echo "sent SIGHUP to the adapter (pid $pid) in $container"
+  echo "  confirm: docker logs --tail 5 $container 2>&1 | grep -i 'pacer config\\|reload rejected'"
+  ;;
+ *) echo 'Usage: grepai-engine {start|stop|reload|pull MODEL|status|logs|metrics}' >&2; exit 2 ;;
 esac

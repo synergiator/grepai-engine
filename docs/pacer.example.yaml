@@ -39,3 +39,33 @@ bands:
     end: "07:00"
     rpm: 40
     target: 0.9
+
+# Applying a change to this file
+# -------------------------------
+# Send SIGHUP to the adapter process; it re-reads THIS file and adopts the new
+# schedule without a restart. Nothing else is needed.
+#
+#   docker exec grepai-engine kill -HUP <adapter pid>
+#   # or, from the wrapper:  grepai-engine reload
+#
+# The process keeps serving throughout. A reload is all-or-nothing:
+#
+#   - the new file is parsed AND validated before anything is adopted, so an
+#     overlap, a gap, a bad mode or a bad tz is rejected and the RUNNING
+#     schedule stays in force;
+#   - the reservation and the 429 backoff are reset, because they belong to the
+#     old schedule and would otherwise delay the first request of a faster band
+#     by the spacing of the slower one;
+#   - a missing file is an ERROR, not "no pacing wanted". Deleting or renaming
+#     the file cannot silently remove a ceiling from a live endpoint.
+#
+# The rejection is logged and the process continues:
+#   grepai-adapter: reload rejected, keeping the running config: <cause>
+#
+# Check what is in force at any time from the adapter's metrics:
+#   grepai_adapter_pacer_mode{mode="on"}        which mode is live
+#   grepai_adapter_pacer_band{band="business"}  which band is in force now
+#   grepai_adapter_pacer_effective_rpm          the ceiling being admitted at
+#
+# observe -> on is therefore a SIGHUP, not a recreate: run in observe until
+# pacer_would_delay_total is understood, then flip the mode and reload.
