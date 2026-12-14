@@ -91,9 +91,21 @@ open(p,"w").write(t.replace(old,"""	payload, _ := json.Marshal(map[string]any{
 mutate indexer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="""if _, ok := indexed[repo.Path]; !ok && queue.enqueue(repo.Path, "discover") {"""
-assert old in t, "completion guard not found"
-open(p,"w").write(t.replace(old,"""if queue.enqueue(repo.Path, "discover") {"""))
+# The completion guard is written TWICE on purpose: the first admission loop,
+# and the re-derive inside queueMu that replays the same edits onto a fresh
+# read so a priority jump landing mid-pass is not clobbered. Either one alone
+# still keeps an already-indexed repository out of the persisted queue, so
+# mutating only one leaves behaviour unchanged and the mutant is equivalent.
+# Strip both to model the regression this test is actually there to catch.
+old_one="""if _, ok := indexed[repo.Path]; !ok && queue.enqueue(repo.Path, "discover") {"""
+old_two="""				if _, ok := indexed[repo.Path]; !ok {
+					queue.enqueue(repo.Path, "discover")
+				}"""
+assert old_one in t, "completion guard (admission loop) not found"
+assert old_two in t, "completion guard (queueMu re-derive) not found"
+t=t.replace(old_one,"""if queue.enqueue(repo.Path, "discover") {""")
+t=t.replace(old_two,"""				queue.enqueue(repo.Path, "discover")""")
+open(p,"w").write(t)
 ' TestReconcileIndexesOnlyOnChange "completed repository requeued every reconcile"
 
 mutate registry.go '
@@ -146,11 +158,17 @@ mutate watch.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
 old="""			if _, statErr := os.Stat(filepath.Join(path, ".git")); statErr == nil {
+				w.mu.Lock()
+				w.repos[path] = true
+				w.mu.Unlock()
 				w.addWatch(fd, path, &skipped)
 				return filepath.SkipDir
 			}"""
 assert old in t, "repo-root stop not found"
 open(p,"w").write(t.replace(old,"""			if _, statErr := os.Stat(filepath.Join(path, ".git")); statErr == nil {
+				w.mu.Lock()
+				w.repos[path] = true
+				w.mu.Unlock()
 				w.addWatch(fd, path, &skipped)
 				return nil
 			}"""))
