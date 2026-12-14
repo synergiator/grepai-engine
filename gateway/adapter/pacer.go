@@ -2,6 +2,8 @@ package adapter
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"math/rand"
 	"sync"
@@ -37,6 +39,12 @@ type Pacer struct {
 	// backoffFactor is the AIMD multiplier, 1 when nothing has been rate
 	// limited. It halves on a 429 and recovers additively.
 	backoffFactor float64
+
+	// path is the pacer config this pacer reloads from. Empty means the config
+	// came from the environment and there is nothing to reload: say so rather
+	// than succeed silently, or a SIGHUP looks like it worked while changing
+	// nothing.
+	path string
 
 	counters pacerCounters
 }
@@ -76,6 +84,96 @@ func NewPacer(cfg PacerConfig, tz string) (*Pacer, error) {
 // Location is the resolved zone, for the startup log line. A wrong tz is then
 // visible as a wrong offset rather than as bands that fire at odd hours.
 func (p *Pacer) Location() *time.Location { return p.loc }
+
+// File is the config path this pacer reloads from, empty when the schedule came
+// from the environment.
+func (p *Pacer) File() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.path
+}
+
+// LoadFrom reads the pacer config from path and adopts it, remembering the path
+// so Reload can re-read the same file.
+//
+// This exists separately from NewPacer because the adapter is built before the
+// supervisor's signal handler is installed: the initial configuration comes
+// from the environment, and the file (when configured) is applied here.
+func (p *Pacer) LoadFrom(path string) error {
+	if path == "" {
+		return errors.New("adapter: pacer file path is empty")
+	}
+	cfg, err := readPacerConfig(path)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cfg = cfg
+	p.path = path
+	// The reservation and the AIMD state belong to the OLD schedule. Carrying
+	// them across a reload would delay the first request of a new, faster band
+	// by the spacing of the old, slower one, which reads as the reload having
+	// half-worked.
+	p.next = time.Time{}
+	p.effectiveRPM = 0
+	p.backoffFactor = 1
+	return nil
+}
+
+// Reload re-reads the pacer config from the path it was loaded from.
+//
+// The running config is REPLACED only after the new file validates, so a typo
+// leaves the last good schedule in force instead of silently disabling pacing.
+// An unparsable file, an overlapping schedule and a deleted file are all errors
+// naming the cause; none of them falls back to an unthrottled default, because
+// doing so would turn an operator typo into an over-quota production run.
+func (p *Pacer) Reload() error {
+	if p == nil {
+		return errors.New("adapter: nil pacer")
+	}
+	p.mu.Lock()
+	path := p.path
+	p.mu.Unlock()
+	if path == "" {
+		return errors.New("adapter: no pacer file configured; nothing to reload")
+	}
+	// readPacerConfig already names the file in every error it returns, so
+	// wrapping it again would only repeat the path.
+	cfg, err := readPacerConfig(path)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cfg = cfg
+	p.next = time.Time{}
+	p.effectiveRPM = 0
+	p.backoffFactor = 1
+	return nil
+}
+
+// readPacerConfig loads and validates one file, so LoadFrom and Reload cannot
+// diverge on how strict they are.
+func readPacerConfig(path string) (PacerConfig, error) {
+	cfg, found, err := LoadPacerFile(path)
+	if err != nil {
+		return PacerConfig{}, err
+	}
+	if !found {
+		// Absence is not "no pacing wanted" at reload time: the file was there
+		// before. Treating it as absent would quietly stop pacing a production
+		// endpoint the moment someone deleted or renamed the file.
+		return PacerConfig{}, fmt.Errorf("%s: file does not exist", path)
+	}
+	if err := cfg.Validate(); err != nil {
+		return PacerConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
 
 // Wait blocks until the caller may issue one provider request.
 //

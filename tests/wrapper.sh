@@ -13,6 +13,14 @@ if [ "\${1:-}" = inspect ]; then
   printf '%s\n' "$tmp"
   exit 0
 fi
+# Reload resolution: the adapter runs under supervisord as a child, so the
+# signal must address that child. Answer one pid for the -x match, and record
+# what was executed so the test can assert the exact verb.
+if [ "\${1:-}" = exec ]; then
+  case "\$*" in
+    *pgrep*) printf '%s\n' "\$@" > "\$CAPTURE.pgrep"; printf '7\n'; exit 0 ;;
+  esac
+fi
 # The readiness gate polls the adapter's health endpoint through docker exec.
 # Answer healthy so the existing cases exercise the path they are about; the
 # not-ready case below flips this.
@@ -141,5 +149,58 @@ fi
 # When the adapter is ready, the same call must reach grepai.
 (cd "$tmp" && "$root/bin/grepai" mcp-serve)
 grep -Fx -- 'mcp-serve' "$CAPTURE" >/dev/null
+
+# --- reload targets the adapter, never PID 1 --------------------------------
+# supervisord runs as PID 1 and treats SIGHUP as "restart everything". A reload
+# that signalled the container (docker kill --signal=HUP) would therefore bounce
+# ollama, the gateway and the indexer to change one schedule. It must address
+# the adapter child by exact name.
+"$root/bin/grepai-engine" reload
+grep -Fx -- 'exec' "$CAPTURE" >/dev/null
+grep -Fx -- 'kill' "$CAPTURE" >/dev/null || {
+  echo "engine wrapper did not signal the adapter: $(cat "$CAPTURE")" >&2
+  exit 1
+}
+grep -Fx -- '-HUP' "$CAPTURE" >/dev/null || {
+  echo "engine wrapper did not send SIGHUP: $(cat "$CAPTURE")" >&2
+  exit 1
+}
+grep -Fx -- '7' "$CAPTURE" >/dev/null || {
+  echo "engine wrapper did not address the adapter pid resolved by pgrep: $(cat "$CAPTURE")" >&2
+  exit 1
+}
+# The resolved pid must come from an exact-name match. A substring match would
+# also catch grepai-gateway or the indexer's grepai child. Assert this on the
+# pgrep invocation specifically: CAPTURE holds the later kill call, so reading
+# it here would check the wrong command and pass vacuously.
+grep -Fx -- '-x' "$CAPTURE.pgrep" >/dev/null || {
+  echo 'engine wrapper matched a process name by substring, not exactly' >&2
+  exit 1
+}
+grep -Fx -- 'grepai-adapter' "$CAPTURE.pgrep" >/dev/null || {
+  echo "engine wrapper did not match on grepai-adapter: $(cat "$CAPTURE.pgrep")" >&2
+  exit 1
+}
+
+# A container where the adapter is not running must say so instead of sending a
+# signal to nothing (which would look like a successful reload).
+cat > "$tmp/docker" <<'MOCK'
+#!/usr/bin/env bash
+if [ "${1:-}" = exec ]; then
+  case "$*" in
+    *pgrep*) exit 1 ;;  # no match: adapter is not running
+  esac
+fi
+printf '%s\n' "$@" > "$CAPTURE"
+MOCK
+chmod +x "$tmp/docker"
+if "$root/bin/grepai-engine" reload 2>"$tmp/err-reload"; then
+  echo 'engine wrapper reported a reload while the adapter was not running' >&2
+  exit 1
+fi
+grep -F 'not running' "$tmp/err-reload" >/dev/null || {
+  echo "engine wrapper did not explain the missing adapter: $(cat "$tmp/err-reload")" >&2
+  exit 1
+}
 
 echo 'wrapper.sh: all checks passed'

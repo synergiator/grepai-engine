@@ -69,6 +69,35 @@ func newCounters() counters {
 // New builds an Adapter from a validated config.
 func New(cfg Config) (*Adapter, error) { return newWithClient(cfg, newHTTPClient(cfg)) }
 
+// ReloadPacer re-reads the pacer config from the file it was loaded from, so a
+// SIGHUP changes the schedule without a container recreate. A rejected config
+// leaves the running one in force; the error names the cause.
+func (a *Adapter) ReloadPacer() error {
+	if a == nil || a.pacer == nil {
+		return errors.New("adapter: no pacer to reload")
+	}
+	return a.pacer.Reload()
+}
+
+// PacerFile is the pacer config path in force, empty when the schedule came
+// from the environment and there is nothing to reload.
+func (a *Adapter) PacerFile() string {
+	if a == nil || a.pacer == nil {
+		return ""
+	}
+	return a.pacer.File()
+}
+
+// LoadPacerFrom applies the pacer file at path, remembering it for ReloadPacer.
+// The adapter is built before the supervisor's signal handler exists, so this is
+// where a configured file becomes the live schedule.
+func (a *Adapter) LoadPacerFrom(path string) error {
+	if a == nil || a.pacer == nil {
+		return errors.New("adapter: no pacer to configure")
+	}
+	return a.pacer.LoadFrom(path)
+}
+
 // newWithClient exists so the nil-client guard is testable; New always
 // supplies a real client.
 func newWithClient(cfg Config, client *http.Client) (*Adapter, error) {

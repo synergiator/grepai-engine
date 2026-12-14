@@ -14,6 +14,9 @@
 #   - AIMD halving on 429 (a wrong declared ceiling becomes unsafe)
 #   - Retry-After as a floor (admitted inside a window the provider refused)
 #   - the java-time fail-closed path (a bad tz silently shifts every band)
+#   - SIGHUP reload adopting the new config (an edit that silently does nothing)
+#   - a missing pacer file at reload (a deleted file stops pacing a live
+#     endpoint instead of being reported)
 #
 # go-mutesting does not build on Go 1.25 (syscall.Dup2 removed for arm64), so
 # this applies each mutant to a copy of the real file and requires the named
@@ -175,6 +178,61 @@ old="""		if s.EffectiveRPM == 0 {
 assert old in t, "snapshot ceiling fallback not found"
 open(p,"w").write(t.replace(old,"		_ = band"))
 ' TestSnapshotReportsTheBackedOffCeilingBeforeTraffic "fresh scrape hides the backoff"
+
+# Reload reads the file but never adopts it: the operator edits the schedule,
+# sends SIGHUP, sees "reloaded" in the log, and nothing changes.
+mutate pacer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""\tcfg, err := readPacerConfig(path)
+\tif err != nil {
+\t\treturn fmt.Errorf("reload %s: %w", path, err)
+\t}
+\tp.mu.Lock()
+\tdefer p.mu.Unlock()
+\tp.cfg = cfg"""
+assert old in t, "reload adopt block not found"
+open(p,"w").write(t.replace(old,"""\tcfg, err := readPacerConfig(path)
+\tif err != nil {
+\t\treturn fmt.Errorf("reload %s: %w", path, err)
+\t}
+\t_ = cfg
+\tp.mu.Lock()
+\tdefer p.mu.Unlock()"""))
+' TestReloadAppliesANewCeiling "reload does not adopt the new config"
+
+# A rejected reload clears the running schedule: a typo in the file turns into
+# a pacer that admits at whatever the zero value means.
+mutate pacer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""\tcfg, err := readPacerConfig(path)
+\tif err != nil {
+\t\treturn fmt.Errorf("reload %s: %w", path, err)
+\t}"""
+assert old in t, "reload error branch not found"
+open(p,"w").write(t.replace(old,"""\tcfg, err := readPacerConfig(path)
+\tif err != nil {
+\t\tcfg = PacerConfig{Mode: PaceOff}
+\t}"""))
+' TestReloadKeepsTheOldConfigWhenTheNewOneIsInvalid "failed reload drops the running config"
+
+# A file that has gone missing reads as "no pacing wanted", which is the one
+# interpretation that silently removes a ceiling from a live endpoint.
+mutate pacer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""\tif !found {
+\t\t// Absence is not "no pacing wanted" at reload time: the file was there
+\t\t// before. Treating it as absent would quietly stop pacing a production
+\t\t// endpoint the moment someone deleted or renamed the file.
+\t\treturn PacerConfig{}, fmt.Errorf("%s: file does not exist", path)
+\t}"""
+assert old in t, "absence guard not found"
+open(p,"w").write(t.replace(old,"""\tif !found {
+\t\treturn PacerConfig{Mode: PaceOff}, nil
+\t}"""))
+' TestReloadOfAMissingFileIsAnError "deleted pacer file silently disables pacing"
 
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)"
