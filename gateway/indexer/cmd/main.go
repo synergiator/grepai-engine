@@ -135,13 +135,18 @@ func newMux(ix *indexer.Indexer) *http.ServeMux {
 		// provider". Known=false is reported explicitly: an unmeasured split
 		// and a clean single-provider pass look identical otherwise, and only
 		// one of them is good news.
-		if s.Attribution.Known {
+		switch {
+		case s.Attribution.Known && s.Attribution.Total() > 0:
 			out["attribution"] = map[string]any{
 				"providers": s.Attribution.Providers,
 				"mixed":     s.Attribution.Mixed(),
 				"total":     s.Attribution.Total(),
 			}
-		} else if !s.LastRun.IsZero() {
+		case s.Attribution.Known:
+			// Measured, but the pass embedded nothing. Reported as its own
+			// state so it cannot be read as a clean single-provider pass.
+			out["attribution"] = map[string]any{"known": true, "total": 0, "embedded": false}
+		case !s.LastRun.IsZero():
 			out["attribution"] = map[string]any{"known": false}
 		}
 		if path := strings.TrimSpace(r.URL.Query().Get("path")); path != "" {

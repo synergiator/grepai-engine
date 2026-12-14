@@ -324,6 +324,21 @@ open(p,"w").write(t.replace(old,"""	if !res.Attribution.Known {
 	}"""))
 ' TestAttributionLogFieldReportsUnknown "the log omits the unmeasured pass"
 
+# A pass that embedded nothing is not a clean measured pass. Rendering it as
+# "mixed=false" claims a measurement that never happened, which is how a silent
+# no-op index reads as healthy.
+mutate indexer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	if res.Attribution.Total() == 0 {
+		return " attribution=no-embeds"
+	}"""
+assert old in t, "empty-pass branch not found"
+open(p,"w").write(t.replace(old,"""	if false {
+		return " attribution=no-embeds"
+	}"""))
+' TestLogDistinguishesAnEmptyPassFromACleanOne "an empty pass rendered as a clean measured pass"
+
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)" >&2
   exit 1

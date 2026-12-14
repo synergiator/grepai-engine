@@ -836,6 +836,12 @@ func attributionLogField(res ReconcileResult) string {
 	if !res.Attribution.Known {
 		return " attribution=unknown"
 	}
+	// A pass that embedded nothing is not the same as a pass served by one
+	// provider: "mixed=false" would claim a clean measured run and hide the
+	// fact that nothing was measured. Say which one it was.
+	if res.Attribution.Total() == 0 {
+		return " attribution=no-embeds"
+	}
 	var parts []string
 	for _, name := range sortedStrings(res.Attribution.Providers) {
 		parts = append(parts, fmt.Sprintf("%s:%d", name, res.Attribution.Providers[name]))
