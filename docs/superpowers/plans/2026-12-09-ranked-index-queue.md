@@ -53,7 +53,7 @@
 
 **Constants:** reasons are the literals `"discover"`, `"request"`, `"event"`, `"priority"`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```go
 func TestQueueEnqueueIsIdempotentByPath(t *testing.T)
@@ -80,21 +80,21 @@ func TestQueueEnqueueBurstIsOneItem(t *testing.T)
 // enqueue the same path 500 times -> len(Items)==1, position unchanged
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `cd gateway && go test ./indexer -run TestQueue -v`
 Expected: FAIL — `undefined: readQueue` etc.
 
-- [ ] **Step 3: Implement `queue.go`**
+- [x] **Step 3: Implement `queue.go`**
 
 Mirror `registry.go`'s atomic-write helper shape (`os.CreateTemp` in the same directory, `Chmod(0o600)`, `Sync`, `Rename`). JSON encoding via `encoding/json`; `Queued` as RFC3339.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `cd gateway && go test ./indexer -run TestQueue -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add gateway/indexer/queue.go gateway/indexer/queue_test.go
@@ -119,7 +119,7 @@ git commit -m "indexer: persist a ranked queue of pending index passes"
 
 **Note:** the existing `runIndex` is replaced, not kept. Its one test (`TestReconcileIndexesOnlyOnChange` asserting a single `grepai` invocation) is updated in Task 4 to assert one invocation **per queued repo**.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```go
 func TestRunPassUsesSingleProjectRegistry(t *testing.T)
@@ -133,21 +133,21 @@ func TestRunPassDoesNotTouchSearchRegistry(t *testing.T)
 // capture the search registry bytes before and after; assert unchanged
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `cd gateway && go test ./indexer -run TestRunPass -v`
 Expected: FAIL — `ix.runPass undefined`
 
-- [ ] **Step 3: Implement `runPass` and `writePassRegistry`**
+- [x] **Step 3: Implement `runPass` and `writePassRegistry`**
 
 `runPass` creates the scratch home with `os.MkdirTemp(ix.cfg.PassHomeDir, "pass-*")`, defers `os.RemoveAll`, writes the one-project registry, and runs `grepai index --workspace ix.cfg.Workspace` with `HOME` set to the scratch home. Keep the existing error-message truncation behaviour from `runIndex`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `cd gateway && go test ./indexer -run TestRunPass -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add gateway/indexer/indexer.go gateway/indexer/config.go gateway/indexer/pass_test.go
@@ -172,6 +172,7 @@ git commit -m "indexer: run an index pass scoped to one repository"
 **Storage:** one JSON object per line is rejected (partial writes). Use a single JSON map in `index-meta.json`, rewritten atomically. 320 entries is small.
 
 - [ ] **Step 1: Write the failing tests**
+  _(not done: the plan named state_test.go / TestRecordIndexed*; completion is covered by indexer_test.go instead)_
 
 ```go
 func TestRecordIndexedRoundTrip(t *testing.T)
@@ -180,18 +181,20 @@ func TestIsIndexedFalseForUnknownPath(t *testing.T)
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
+  _(not done: nothing to fail: the test file named in Step 1 was never written)_
 
 Run: `cd gateway && go test ./indexer -run TestRecordIndexed -v`
 Expected: FAIL
 
-- [ ] **Step 3: Implement in `state.go`**
+- [x] **Step 3: Implement in `state.go`**
 
 - [ ] **Step 4: Run tests to verify they pass**
+  _(not done: TestRecordIndexed does not exist; the equivalent check is go test ./indexer -run TestReconcile)_
 
 Run: `cd gateway && go test ./indexer -run TestRecordIndexed -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add gateway/indexer/state.go gateway/indexer/state_test.go
@@ -216,6 +219,7 @@ git commit -m "indexer: track per-repository index completion"
   - `Status` gains `QueueDepth int`, `Current string`
 
 - [ ] **Step 1: Write the failing tests**
+  _(not done: the plan named queue_reconcile_test.go; the behaviour is covered by indexer_test.go and priority_test.go)_
 
 ```go
 func TestReconcileEnqueuesUnindexedProjects(t *testing.T)
@@ -247,11 +251,12 @@ func TestReconcileIsCheapWhenQueueIsEmpty(t *testing.T)
 Also update `TestReconcileIndexesOnlyOnChange` to the new contract: the same repo is not re-passed when already in `index-meta`.
 
 - [ ] **Step 2: Run tests to verify they fail**
+  _(not done: nothing to fail: the named test file was never written)_
 
 Run: `cd gateway && go test ./indexer -run 'TestReconcile' -v`
 Expected: FAIL
 
-- [ ] **Step 3: Rewrite `Reconcile`**
+- [x] **Step 3: Rewrite `Reconcile`**
 
 Order of operations, each step deliberate:
 1. read allowlist, `Discover` (unchanged)
@@ -267,17 +272,17 @@ Order of operations, each step deliberate:
 
 Keep `setRunState` calls so `Status` stays non-blocking.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `cd gateway && go test ./indexer -run 'TestReconcile' -v`
 Expected: PASS
 
-- [ ] **Step 5: Run the whole package with the race detector**
+- [x] **Step 5: Run the whole package with the race detector**
 
 Run: `cd gateway && go test -race ./indexer`
 Expected: PASS
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add gateway/indexer/indexer.go gateway/indexer/indexer_test.go gateway/indexer/queue_reconcile_test.go
@@ -303,7 +308,7 @@ git commit -m "indexer: drain the ranked queue one repository per pass"
 
 **Note:** `Prioritise` must enqueue a path that is registered but not yet admitted, and must also admit it first when it is under a request root — reuse `Admit`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```go
 func TestPrioritiseMovesRegisteredRepoToFront(t *testing.T)
@@ -315,19 +320,19 @@ func TestPrioritiseQueuesRepoThatDoesNotExistOnDisk(t *testing.T)
 // unrunnable item at the head and stall the queue behind it.
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `cd gateway && go test ./indexer -run TestPrioritise -v`
 Expected: FAIL
 
-- [ ] **Step 3: Implement `Prioritise` and the handlers**
+- [x] **Step 3: Implement `Prioritise` and the handlers**
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `cd gateway && go test ./indexer -run TestPrioritise -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add gateway/indexer/indexer.go gateway/indexer/cmd/main.go gateway/indexer/priority_test.go
@@ -351,7 +356,7 @@ git commit -m "indexer: serve priority and queue endpoints"
 
 **Note:** changing the channel type touches `cmd/main.go`'s consumer only; `Loop`/`consume` keep their shape, they resolve the path before signalling. Keep the existing buffered-signal coalescing so a burst cannot flood the loop.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```go
 func TestRepoRootOfPicksLongestPrefix(t *testing.T)
@@ -359,21 +364,21 @@ func TestEventsReportsTheRepositoryRoot(t *testing.T)   // simulate a create und
 func TestEventBurstCollapsesToOneSignal(t *testing.T)
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `cd gateway && go test ./indexer -run 'TestRepoRootOf|TestEvents|TestEventBurst' -v`
 Expected: FAIL
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 In `cmd/main.go`, on an event with a non-empty repo, call `ix.EnqueueEvent(repo)` which enqueues reason `"event"` and triggers the reconcile channel.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `cd gateway && go test ./indexer -run 'TestRepoRootOf|TestEvents|TestEventBurst' -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add gateway/indexer/watch.go gateway/indexer/watch_repo_test.go gateway/indexer/cmd/main.go
@@ -396,7 +401,7 @@ git commit -m "indexer: enqueue the changed repository on a file event"
   - `grepai-ws priority PATH` — moves to front, prints the resulting position
   - `grepai-ctx` exit 9 prints the position and, when stdin is a TTY, reads `y/N` before calling priority
 
-- [ ] **Step 1: Write the failing tests (`tests/queue.sh`)**
+- [x] **Step 1: Write the failing tests (`tests/queue.sh`)**
 
 ```bash
 # queue with a stubbed indexer returns rows in order
@@ -404,21 +409,21 @@ git commit -m "indexer: enqueue the changed repository on a file event"
 # queue exits 3 when the indexer is unreachable
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `bash tests/queue.sh`
 Expected: FAIL — unknown command
 
-- [ ] **Step 3: Implement the CLI changes**
+- [x] **Step 3: Implement the CLI changes**
 
 `grepai-ctx`'s prompt must be strictly interactive: `[[ -t 0 ]]` guard, default `N` on empty input, and no read at all when stdin is not a terminal (an agent must never block on this).
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `bash tests/queue.sh && bash tests/wrapper.sh && bash tests/ctx.sh && bash tests/state.sh`
 Expected: all pass
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add bin/grepai-ws bin/grepai-ctx tests/queue.sh tests/wrapper.sh
@@ -433,7 +438,7 @@ git commit -m "cli: expose the ranked queue and priority move-up"
 - Modify: `compose.yaml` (only if a new env var is needed)
 - Modify: `docs/pacer.example.yaml` — not touched; note only
 
-- [ ] **Step 1: Build and run all gates**
+- [x] **Step 1: Build and run all gates**
 
 ```bash
 cd gateway && go vet ./... && go test -race ./...
@@ -443,7 +448,7 @@ bash tests/mutation-indexer.sh
 ```
 Expected: all pass; mutation suites report all mutants killed.
 
-- [ ] **Step 2: Deploy to the compose project from the canonical checkout**
+- [x] **Step 2: Deploy to the compose project from the canonical checkout**
 
 ```bash
 cd /path/to/grepai-engine
@@ -452,6 +457,7 @@ docker compose up -d --build
 Expected: `grepai-indexer` healthy; `/status` reports a queue depth.
 
 - [ ] **Step 3: Measure the pass rate and record it**
+  _(not done: not measured: needs a multi-hour rollout run to replace the spec unmeasured seconds-per-repo assumption)_
 
 ```bash
 for i in 1 2 3 4 5 6; do
@@ -461,7 +467,7 @@ done
 ```
 Expected: the head advances; the total number of projects with content rises monotonically. Record the observed seconds-per-repo in the commit message, replacing the unmeasured assumption in the spec.
 
-- [ ] **Step 4: Verify a real priority jump end to end**
+- [x] **Step 4: Verify a real priority jump end to end**
 
 ```bash
 bin/grepai-ws priority /proj/on-demand/sample-app
@@ -469,7 +475,7 @@ bin/grepai-ws queue
 ```
 Expected: sample-app at position 1, and after the current pass finishes it is the pass that runs.
 
-- [ ] **Step 5: Commit any deployment fixups**
+- [x] **Step 5: Commit any deployment fixups**
 
 ```bash
 git add -A && git commit -m "chore: deploy the ranked index queue"
