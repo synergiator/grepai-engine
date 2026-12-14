@@ -246,6 +246,43 @@ open(p,"w").write(t.replace(old,"""\tif !found {
 \t}"""))
 ' TestReloadOfAMissingFileIsAnError "deleted pacer file silently disables pacing"
 
+# The zone resolves to a FIXED offset: every winter band is right and every
+# summer band shifts by an hour. No boundary test written in UTC can see this,
+# because BandAt reads whatever wall clock its caller supplies; the defect lives
+# in zone RESOLUTION.
+mutate pacer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""\t\tloc, err = time.LoadLocation(tz)
+\t\tif err != nil {
+\t\t\treturn nil, err
+\t\t}"""
+assert old in t, "tz resolution block not found"
+new="""\t\tloc, err = time.LoadLocation(tz)
+\t\tif err != nil {
+\t\t\treturn nil, err
+\t\t}
+\t\tloc = time.FixedZone("fixed", 3600)"""
+open(p,"w").write(t.replace(old,new,1))
+' TestPacerLocationIsDSTAware "zone resolved as a fixed offset (DST-blind)"
+
+# A misspelled zone falls back to UTC instead of refusing to start, so bands
+# silently fire at the wrong local hour and nothing reports it.
+mutate pacer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""\t\tloc, err = time.LoadLocation(tz)
+\t\tif err != nil {
+\t\t\treturn nil, err
+\t\t}"""
+assert old in t, "tz resolution block not found"
+new="""\t\tloc, err = time.LoadLocation(tz)
+\t\tif err != nil {
+\t\t\tloc = time.UTC
+\t\t}"""
+open(p,"w").write(t.replace(old,new,1))
+' TestPacerRefusesAnUnknownZone "unknown zone silently falls back to UTC"
+
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)"
   exit 1
