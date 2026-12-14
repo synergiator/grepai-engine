@@ -184,37 +184,49 @@ open(p,"w").write(t.replace(old,"		_ = band"))
 mutate pacer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="""\tcfg, err := readPacerConfig(path)
-\tif err != nil {
-\t\treturn fmt.Errorf("reload %s: %w", path, err)
-\t}
-\tp.mu.Lock()
+old="""\tp.mu.Lock()
 \tdefer p.mu.Unlock()
-\tp.cfg = cfg"""
+\tp.cfg = cfg
+\tp.next = time.Time{}
+\tp.effectiveRPM = 0
+\tp.backoffFactor = 1
+\treturn nil
+}"""
 assert old in t, "reload adopt block not found"
-open(p,"w").write(t.replace(old,"""\tcfg, err := readPacerConfig(path)
-\tif err != nil {
-\t\treturn fmt.Errorf("reload %s: %w", path, err)
-\t}
+new="""\tp.mu.Lock()
+\tdefer p.mu.Unlock()
 \t_ = cfg
-\tp.mu.Lock()
-\tdefer p.mu.Unlock()"""))
+\tp.next = time.Time{}
+\tp.effectiveRPM = 0
+\tp.backoffFactor = 1
+\treturn nil
+}"""
+open(p,"w").write(t.replace(old,new,1))
 ' TestReloadAppliesANewCeiling "reload does not adopt the new config"
 
 # A rejected reload clears the running schedule: a typo in the file turns into
 # a pacer that admits at whatever the zero value means.
+#
+# The anchor includes the function signature because the same block also appears
+# in LoadFrom; targeting the bare block mutates LoadFrom instead, which the test
+# never exercises and the mutant then survives.
 mutate pacer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
+marker="func (p *Pacer) Reload() error {"
+i=t.find(marker)
+assert i >= 0, "Reload not found"
 old="""\tcfg, err := readPacerConfig(path)
 \tif err != nil {
-\t\treturn fmt.Errorf("reload %s: %w", path, err)
+\t\treturn err
 \t}"""
-assert old in t, "reload error branch not found"
-open(p,"w").write(t.replace(old,"""\tcfg, err := readPacerConfig(path)
+j=t.find(old,i)
+assert j >= 0, "reload error branch not found"
+new="""\tcfg, err := readPacerConfig(path)
 \tif err != nil {
 \t\tcfg = PacerConfig{Mode: PaceOff}
-\t}"""))
+\t}"""
+open(p,"w").write(t[:j]+new+t[j+len(old):])
 ' TestReloadKeepsTheOldConfigWhenTheNewOneIsInvalid "failed reload drops the running config"
 
 # A file that has gone missing reads as "no pacing wanted", which is the one
