@@ -300,7 +300,11 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 	// landed in that window would otherwise be clobbered by this write. The
 	// window is short (no pass has run yet) but it is real, so take queueMu
 	// rather than argue about the odds.
-	if queueChanged {
+	// The gate is not "did anything get added" but "does this copy differ from
+	// the file". A correction changes an item that is already there, so gating on
+	// additions alone silently discards it and the engine keeps ranking backfill
+	// as proven drift for as long as it runs.
+	if queueChanged || queue.dirty {
 		ix.queueMu.Lock()
 		queue, err = readQueue(ix.cfg.QueuePath)
 		if err == nil {

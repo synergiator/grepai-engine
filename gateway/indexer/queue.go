@@ -24,6 +24,13 @@ type QueueItem struct {
 // jump requested while a pass is running would otherwise be lost on restart.
 type Queue struct {
 	Items []QueueItem `json:"items"`
+
+	// dirty records that this copy no longer matches the file it came from,
+	// without anything having been added to it. Correcting a stale label does
+	// exactly that, and a caller that only asks "was anything newly added" would
+	// then skip the write and discard the correction, re-applying and losing it
+	// on every cycle. Transient by construction: a queue read from disk is clean.
+	dirty bool
 }
 
 // readQueue loads the queue, returning an empty queue when the file does not
@@ -163,8 +170,9 @@ func (q *Queue) admit(path, reason string) bool {
 		return true
 	}
 	if rankOf(reason) <= rankOf(q.Items[idx].Reason) {
-		if isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) {
+		if isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) && q.Items[idx].Reason != reason {
 			q.Items[idx].Reason = reason
+			q.dirty = true
 		}
 		return false
 	}
@@ -173,6 +181,7 @@ func (q *Queue) admit(path, reason string) bool {
 	item.Reason = reason
 	item.Queued = time.Now()
 	q.insertByRank(item)
+	q.dirty = true
 	return false
 }
 
@@ -198,6 +207,7 @@ func (q *Queue) insertByRank(item QueueItem) {
 	q.Items = append(q.Items, QueueItem{})
 	copy(q.Items[at+1:], q.Items[at:])
 	q.Items[at] = item
+	q.dirty = true
 }
 
 // prioritise inserts a repository at the head, or moves it there if it is

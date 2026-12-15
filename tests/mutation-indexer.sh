@@ -453,7 +453,10 @@ PYMUT
 mutate queue.go "$(cat <<'PYMUT'
 import sys
 p=sys.argv[1]; t=open(p).read()
-old = '\t\tif isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) {\n\t\t\tq.Items[idx].Reason = reason\n\t\t}\n'
+old = '''\t\tif isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) && q.Items[idx].Reason != reason {
+\t\t\tq.Items[idx].Reason = reason
+\t\t\tq.dirty = true
+\t\t}'''
 assert old in t, 'drift reason correction not found'
 open(p,'w').write(t.replace(old, '\t\t_ = path\n', 1))
 PYMUT
@@ -465,11 +468,39 @@ PYMUT
 mutate queue.go "$(cat <<'PYMUT'
 import sys
 p=sys.argv[1]; t=open(p).read()
-old = 'if isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) {'
+old = 'if isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) && q.Items[idx].Reason != reason {'
 assert old in t, 'drift-correction guard not found'
 open(p,'w').write(t.replace(old, 'if true {', 1))
 PYMUT
 )" TestQueueEnqueueIsIdempotentByPath "a repeated enqueue overwrote the reason it was queued with"
+
+# Correcting a stale label changes an item that is already queued, so nothing is
+# added and a gate that only asks "was anything newly added" skips the write. The
+# correction is then re-applied and discarded on every cycle and never reaches
+# disk, which is invisible in memory and permanent on a steady estate.
+mutate indexer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old = "\tif queueChanged || queue.dirty {"
+assert old in t, "queue write gate not found"
+open(p,"w").write(t.replace(old, "\tif queueChanged {", 1))
+' TestReconcilePersistsACorrectedDriftReason "a corrected drift reason never reached disk and the backfill kept its rank"
+
+# The correction has to mark the copy as differing from the file, or the gate
+# correctly sees nothing to write and the label change is lost.
+mutate queue.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old = """\t\tif isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) && q.Items[idx].Reason != reason {
+\t\t\tq.Items[idx].Reason = reason
+\t\t\tq.dirty = true
+\t\t}"""
+assert old in t, "drift correction block not found"
+new = """\t\tif isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) && q.Items[idx].Reason != reason {
+\t\t\tq.Items[idx].Reason = reason
+\t\t}"""
+open(p,"w").write(t.replace(old, new, 1))
+' TestReconcilePersistsACorrectedDriftReason "a label correction changed only the in-memory copy"
 
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)" >&2
