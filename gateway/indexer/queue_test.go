@@ -271,3 +271,52 @@ func TestQueueAdmitsAheadOfBaselineButBehindAJump(t *testing.T) {
 		}
 	}
 }
+
+// TestQueueCorrectsARankThatIsNoLongerJustified is the case the live
+// deployment produced.
+//
+// The queue is persisted, so it outlives the binary that wrote it. Ranking was
+// changed to distinguish a proven change from an un-fingerprinted backfill, but
+// a queue written by the previous build already held 278 backfill entries
+// labelled "stale" -- and the rule "move an item only when the new reason
+// outranks the one it holds" then refused to correct them. They stayed ranked
+// as proven drift and kept overtaking real changes.
+//
+// A reason that no longer matches the evidence is a stale label, not a claim to
+// defend: it must be corrected in place, without changing the item's position
+// among its peers beyond what the corrected rank implies.
+func TestQueueCorrectsARankThatIsNoLongerJustified(t *testing.T) {
+	q := &Queue{}
+	// A queue written by the previous build: two backfill repositories that
+	// were labelled with the reason that outranks them.
+	q.Items = []QueueItem{
+		{Path: "/proj/backfill-a", Reason: "stale"},
+		{Path: "/proj/backfill-b", Reason: "stale"},
+	}
+
+	for _, path := range []string{"/proj/backfill-a", "/proj/backfill-b"} {
+		if reported := q.admit(path, "stale-baseline"); reported {
+			t.Fatalf("correcting %q reported it as newly added", path)
+		}
+	}
+	if len(q.Items) != 2 {
+		t.Fatalf("queue holds %d items, want 2: %+v", len(q.Items), q.Items)
+	}
+	for _, item := range q.Items {
+		if item.Reason != "stale-baseline" {
+			t.Fatalf("%q still carries reason %q after the evidence no longer justifies it", item.Path, item.Reason)
+		}
+	}
+	// Arrival order is preserved: the correction changes rank, not queue order
+	// among items that share the corrected rank.
+	if q.Items[0].Path != "/proj/backfill-a" || q.Items[1].Path != "/proj/backfill-b" {
+		t.Fatalf("correction reordered peers: %+v", q.Items)
+	}
+
+	// A correction must never *promote* work by relabelling it, and a proven
+	// change still outranks the corrected items.
+	q.admit("/proj/changed", "stale")
+	if q.Items[0].Path != "/proj/changed" {
+		t.Fatalf("head = %q, want the proven change ahead of the corrected backfill", q.Items[0].Path)
+	}
+}
