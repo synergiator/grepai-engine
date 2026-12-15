@@ -101,28 +101,83 @@ func (q *Queue) head() (QueueItem, bool) {
 }
 
 // enqueue adds a repository to the tail, returning whether it was newly added.
-// reason is one of "discover", "request", "event" or "priority".
+// reason is one of "discover", "request", "event", "priority", "stale" or
+// "stale-baseline".
 //
 // Triggers arrive in bursts and from several sources at once, so a repository
 // already waiting is left exactly where it is: it keeps its position, its
 // attempt count and any error it is carrying. The one exception is a priority
 // request, which must not be silently downgraded to the tail.
 func (q *Queue) enqueue(path, reason string) bool {
-	jump := reason == "priority"
-	if _, ok := q.position(path); ok {
-		if jump {
-			// The item is already queued; the request changes its rank, not
-			// the fact that it is queued.
-			q.promoteFront(path, reason)
-		}
-		return false
+	return q.admit(path, reason)
+}
+
+// Queue ranks, highest first. The order is the whole point of the queue, and
+// the middle rank is the one that had to be added deliberately.
+//
+//	priority       a human asked for this repository
+//	stale          its tree provably changed since the pass that indexed it
+//	everything else  no evidence either way: discovery, filesystem events,
+//	                 and the one-pass backfill of a repository that has never
+//	                 been fingerprinted
+//
+// A proven change reaches the index ahead of work that is only waiting for its
+// turn. Without this rank the two shared a place at the tail, and a live edit
+// measured at ~11 hours behind the un-fingerprinted backfill of 293 unchanged
+// repositories. Baseline work is not demoted below anything else: it keeps
+// arrival order among itself, so the backfill still drains predictably.
+//
+// A priority request still outranks a detected change, because the human is
+// waiting on it and the detector has no such claim.
+func rankOf(reason string) int {
+	switch reason {
+	case "priority":
+		return 3
+	case "stale":
+		return 2
+	default:
+		return 1
 	}
-	if jump {
-		q.promoteFront(path, reason)
+}
+
+// admit enqueues a repository at the position its reason earns, returning
+// whether it was newly added.
+//
+// An item already queued is moved only when the new reason outranks the reason
+// it was queued with, so a loop that re-detects the same drift does not keep
+// rewriting the queue, and a priority request is never downgraded by a later
+// sweep. The attempt count and last error travel with a moved item.
+func (q *Queue) admit(path, reason string) bool {
+	idx := q.index(path)
+	if idx < 0 {
+		q.insertByRank(QueueItem{Path: path, Reason: reason, Queued: time.Now()})
 		return true
 	}
-	q.Items = append(q.Items, QueueItem{Path: path, Reason: reason, Queued: time.Now()})
-	return true
+	if rankOf(reason) <= rankOf(q.Items[idx].Reason) {
+		return false
+	}
+	item := q.Items[idx]
+	q.Items = append(q.Items[:idx], q.Items[idx+1:]...)
+	item.Reason = reason
+	item.Queued = time.Now()
+	q.insertByRank(item)
+	return false
+}
+
+// insertByRank places item after every item of equal or higher rank, so the
+// head is the highest-ranked and arrival order is preserved within a rank.
+func (q *Queue) insertByRank(item QueueItem) {
+	rank := rankOf(item.Reason)
+	at := len(q.Items)
+	for i, existing := range q.Items {
+		if rankOf(existing.Reason) < rank {
+			at = i
+			break
+		}
+	}
+	q.Items = append(q.Items, QueueItem{})
+	copy(q.Items[at+1:], q.Items[at:])
+	q.Items[at] = item
 }
 
 // prioritise inserts a repository at the head, or moves it there if it is

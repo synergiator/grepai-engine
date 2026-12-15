@@ -218,3 +218,56 @@ func TestQueueEnqueueBurstIsOneItem(t *testing.T) {
 		t.Fatalf("position = %d, %v; want 1, true", pos, ok)
 	}
 }
+
+// TestQueueAdmitsAheadOfBaselineButBehindAJump pins the three ranks the queue
+// has to keep distinct.
+//
+// The case it exists for was measured on the deploying estate: when drift
+// detection shipped, all 322 already-indexed repositories had no fingerprint,
+// so the first sweep queued every one of them and a fresh edit arrived at the
+// tail -- behind ~11 hours of passes that could only discover they had nothing
+// to do. A proven change has to reach the index before work that is merely
+// waiting for its turn.
+//
+// Rank, highest first, and each is pinned by an existing test:
+//
+//	priority  a human asked for it                 (jump)
+//	stale     the tree provably changed since its pass
+//	baseline  queued with no evidence either way   (discover, event)
+func TestQueueAdmitsAheadOfBaselineButBehindAJump(t *testing.T) {
+	q := &Queue{}
+	q.enqueue("/proj/discovered", "discover")
+	q.enqueue("/proj/baseline", "stale-baseline")
+	q.enqueue("/proj/evented", "event")
+
+	if !q.admit("/proj/changed", "stale") {
+		t.Fatal("admit reported the changed repository as already queued")
+	}
+	if got := q.Items[0].Path; got != "/proj/changed" {
+		t.Fatalf("head = %q, want the changed repository ahead of the baseline", got)
+	}
+	if len(q.Items) != 4 {
+		t.Fatalf("queue holds %d items, want 4: %+v", len(q.Items), q.Items)
+	}
+
+	// A human request still outranks a detected change.
+	q.admit("/proj/asked", "priority")
+	if got := q.Items[0].Path; got != "/proj/asked" {
+		t.Fatalf("head = %q, want the human request ahead of the detected change", got)
+	}
+
+	// Baseline items keep the order they arrived in, behind the change.
+	var tail []string
+	for _, item := range q.Items[2:] {
+		tail = append(tail, item.Path)
+	}
+	want := []string{"/proj/discovered", "/proj/baseline", "/proj/evented"}
+	if len(tail) != len(want) {
+		t.Fatalf("tail = %v, want %v", tail, want)
+	}
+	for i := range want {
+		if tail[i] != want[i] {
+			t.Fatalf("tail = %v, want %v (baseline order must be preserved)", tail, want)
+		}
+	}
+}

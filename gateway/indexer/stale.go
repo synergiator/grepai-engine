@@ -10,6 +10,12 @@ import (
 	"strings"
 )
 
+// whyUnrecorded is the verdict for a repository with no fingerprint, as
+// opposed to one whose tree changed. Both need a pass, but only a changed tree
+// is evidence of drift, and the queue rank depends on that difference, so the
+// wording is shared rather than duplicated as a literal.
+const whyUnrecorded = "no fingerprint recorded for this repository yet"
+
 // StaleRepo is one repository whose working tree no longer matches the
 // fingerprint recorded at its last index pass.
 type StaleRepo struct {
@@ -20,6 +26,16 @@ type StaleRepo struct {
 	// reason rather than only the fact is the difference between "this needs a
 	// refresh" and knowing whether the detector is behaving.
 	Why string `json:"why"`
+}
+
+// queueReason is the queue reason this verdict earns. It is derived from the
+// verdict rather than carried alongside it, so the sweep and the replay onto a
+// freshly-read queue cannot disagree about the rank of the same repository.
+func (s StaleRepo) queueReason() string {
+	if s.Why == whyUnrecorded {
+		return "stale-baseline"
+	}
+	return "stale"
 }
 
 // Fingerprint identifies the working tree of one repository by what it

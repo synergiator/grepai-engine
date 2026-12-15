@@ -379,7 +379,7 @@ open(p,"w").write(t.replace(old,"",1))
 mutate stale_store.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="""		return true, "no fingerprint recorded for this repository yet", nil"""
+old="""		return true, whyUnrecorded, nil"""
 assert old in t, "no-record branch not found"
 open(p,"w").write(t.replace(old,"""		return false, "", nil""",1))
 ' TestStaleWithNoRecordIsStale "an unrecorded repository reported as current"
@@ -387,11 +387,11 @@ open(p,"w").write(t.replace(old,"""		return false, "", nil""",1))
 mutate indexer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="""	if err := state.prune(admitted2); err != nil {
+old="""	if err := state.prune(admittedPaths); err != nil {
 		return res, fmt.Errorf("prune index state: %w", err)
 	}"""
 assert old in t, "prune call not found"
-open(p,"w").write(t.replace(old,"""	_ = admitted2""",1))
+open(p,"w").write(t.replace(old,"""	_ = admittedPaths""",1))
 ' TestReconcilePrunesFingerprintsOfRemovedRepositories "the reconcile stopped pruning removed repositories"
 
 mutate indexer.go '
@@ -411,6 +411,40 @@ old="""	detectDrift := state.usable()"""
 assert old in t, "drift gate not found"
 open(p,"w").write(t.replace(old,"""	detectDrift := true""",1))
 ' TestUnrecordableFingerprintDoesNotLoopForever "drift detection left running with nowhere to record"
+
+# --- queue rank --------------------------------------------------------------
+# Drift detection shipped with one rank for "queued", so a live edit waited
+# behind the whole un-fingerprinted backfill (~11 hours, measured). These are
+# the ways that ordering silently reverts.
+
+mutate queue.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	case "stale":
+		return 2"""
+assert old in t, "stale rank not found"
+open(p,"w").write(t.replace(old,"""	case "stale":
+		return 1""",1))
+' TestQueueAdmitsAheadOfBaselineButBehindAJump "a proven change lost its rank and shared the tail with the backfill"
+
+mutate queue.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	case "priority":
+		return 3"""
+assert old in t, "priority rank not found"
+open(p,"w").write(t.replace(old,"""	case "priority":
+		return 2""",1))
+' TestQueueAdmitsAheadOfBaselineButBehindAJump "a human request stopped outranking a detected change"
+
+mutate stale.go "$(cat <<'PYMUT'
+import sys
+p=sys.argv[1]; t=open(p).read()
+old = '\tif s.Why == whyUnrecorded {\n\t\treturn "stale-baseline"\n\t}\n\treturn "stale"\n'
+assert old in t, 'queueReason derivation not found'
+open(p,'w').write(t.replace(old, '\treturn "stale"\n', 1))
+PYMUT
+)" TestReconcileRanksAProvenChangeAheadOfTheBackfill "the backfill queued as proven drift and overtook real changes"
 
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)" >&2
