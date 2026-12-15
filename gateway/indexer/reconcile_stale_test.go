@@ -325,3 +325,74 @@ func TestReconcileRanksAProvenChangeAheadOfTheBackfill(t *testing.T) {
 		t.Fatalf("grepai invoked %d times, want %d (one per repository plus the changed one)", len(calls), len(names)+1)
 	}
 }
+
+// TestReconcilePersistsACorrectedDriftReason is the defect that shipped twice.
+//
+// Correcting a label in memory is not correcting it. The reconcile writes the
+// queue only when something was newly queued, and a correction changes an item
+// that is already there, so the corrected reason never reached the file: the
+// next sweep re-read the old label, "corrected" it again, and the engine kept
+// ranking 277 backfill repositories as proven drift for as long as it ran. That
+// was observable on the live deployment immediately after the fix supposedly
+// landed, which is how it was caught.
+func TestReconcilePersistsACorrectedDriftReason(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "one")
+	b := filepath.Join(root, "two")
+	for _, repo := range []string{a, b} {
+		mkRepo(t, repo)
+		writeFile(t, filepath.Join(repo, "a.go"), "package a\n", time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+	}
+
+	ix, _ := newTestIndexer(t, root, ModeAuto)
+
+	// Two reconciles so both repositories have run a pass and are therefore
+	// admitted from here on. One pass per reconcile, so this takes two.
+	for i := 0; i < 2; i++ {
+		if _, err := ix.Reconcile(context.Background()); err != nil {
+			t.Fatalf("setup Reconcile %d: %v", i+1, err)
+		}
+	}
+
+	// The state a queue written by the previous build leaves behind: both
+	// repositories are indexed but carry no fingerprint, so the current evidence
+	// says "missing a record" (backfill) while the queue says "proven drift".
+	st, err := loadIndexState(ix.cfg.StateRecordPath)
+	if err != nil {
+		t.Fatalf("load index state: %v", err)
+	}
+	for _, repo := range []string{a, b} {
+		delete(st.Repos, fingerprintKey(repo))
+	}
+	if err := st.save(); err != nil {
+		t.Fatalf("save index state: %v", err)
+	}
+	seed := &Queue{Items: []QueueItem{
+		{Path: a, Reason: "stale"},
+		{Path: b, Reason: "stale"},
+	}}
+	if err := writeQueue(ix.cfg.QueuePath, seed); err != nil {
+		t.Fatalf("seed queue: %v", err)
+	}
+
+	if _, err := ix.Reconcile(context.Background()); err != nil {
+		t.Fatalf("correcting Reconcile: %v", err)
+	}
+
+	// The sweep corrects both labels, then the pass consumes exactly one of
+	// them. The one still waiting must carry the corrected reason ON DISK: a
+	// correction held only in memory is re-applied and discarded every cycle, so
+	// the engine keeps ranking backfill as proven drift for as long as it runs.
+	q, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		t.Fatalf("read queue: %v", err)
+	}
+	if len(q.Items) != 1 {
+		t.Fatalf("queue holds %d items, want 1 (one pass should have consumed one): %+v",
+			len(q.Items), q.Items)
+	}
+	if q.Items[0].Reason != "stale-baseline" {
+		t.Fatalf("on disk %q still carries reason %q after the reconcile that corrected it",
+			q.Items[0].Path, q.Items[0].Reason)
+	}
+}
