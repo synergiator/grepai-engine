@@ -155,6 +155,37 @@ workspace_chunks() {
     2>/dev/null | sed -n 's/.*"count":\([0-9]*\).*/\1/p'
 }
 
+# drift_note reports how much of the shared index no longer matches the disk.
+#
+# The shared-workspace branch runs no refresh: it reads vectors that were
+# written whenever the last pass ran, so a result can describe code that is no
+# longer there. Measured on the deploying estate before this existed: 25 of 51
+# files in one actively edited checkout had drifted, and nothing in the output
+# said so. A caller cannot see `file:line` and know it is out of date, so the
+# wrapper states it.
+#
+# Three outcomes, and the difference matters: a count above zero is drift, a
+# count of zero is silence (a warning on a healthy index stops meaning
+# anything), and an unreadable indexer is "unknown" - never clean, because
+# "could not read" and "nothing is stale" are different claims.
+drift_note() {
+  local raw count
+  raw="$(docker exec "$container" curl -s --max-time 5 "$status_url/status" 2>/dev/null || true)"
+  count="$(printf '%s' "$raw" | sed -n 's/.*"stale_count":\([0-9]*\).*/\1/p' | head -1)"
+  if [[ -z "$count" ]]; then
+    echo "caveat: index drift unknown - could not read the index state from ${status_url}." >&2
+    echo "  This answer comes from stored vectors of unknown age. Treat a" >&2
+    echo "  mismatch with the working tree as expected, and verify with rg." >&2
+    return 0
+  fi
+  if (( count > 0 )); then
+    echo "caveat: index drift - ${count} repositories have changed since they were" >&2
+    echo "  last indexed, so parts of this answer may describe code that is no" >&2
+    echo "  longer there. Verify a hit with rg before relying on it." >&2
+  fi
+  return 0
+}
+
 search_workspace() {
   # Scope to this checkout. An unscoped workspace search answers with sibling
   # projects at the top scores - measured: a question about example-project returned
@@ -185,6 +216,7 @@ search_workspace() {
       exit 1
     fi
   fi
+  drift_note
   printf '%s' "$results" | render "$threshold" "$scope" "$query"
   # Below a few hundred chunks a project is almost certainly still mid-backfill
   # rather than genuinely small, so say so instead of letting "no results" stand.

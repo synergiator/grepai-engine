@@ -250,10 +250,22 @@ printf '[{"file_path":"code/me/a.py","start_line":1,"end_line":2,"score":0.8}]\n
 SCOPED
 chmod +x "$tmp/scoped"
 # One-shot docker stub: the workspace path shells out to docker exec grepai.
+# The /status call the drift disclosure makes also comes through here, so the
+# stub has to answer it rather than forwarding it to the search stub - which
+# would return search JSON and read as an unreadable index state.
 cat > "$tmp/docker" <<'DOCKER'
 #!/usr/bin/env bash
 shift 2  # drop "exec <container>"
 if [ "${1:-}" = env ]; then shift 2; fi
+case "$*" in
+  *"/status"*)
+    case "${MOCK_STATUS_JSON-__unset__}" in
+      MOCK_STATUS_UNREADABLE) exit 0 ;;   # empty body: state genuinely unreadable
+      __unset__) printf '%s' '{"stale_count":0}' ;;
+      *) printf '%s' "$MOCK_STATUS_JSON" ;;
+    esac
+    exit 0 ;;
+esac
 exec "$SCOPE_BIN" "$@"
 DOCKER
 chmod +x "$tmp/docker"
@@ -286,5 +298,47 @@ grep -q 'GREPAI_CTX_REFRESH_TIMEOUT' "$tmp/err_to" || fail "timeout message did 
 
 # --- usage errors ----------------------------------------------------------
 if "$tmp/grepai-ctx" >/dev/null 2>&1; then fail "no query should be a usage error"; else [ "$?" -eq 2 ] || fail "expected exit 2 for a missing query"; fi
+
+
+# --- a workspace search must disclose drift, not imply freshness ------------
+# The shared-workspace branch runs no refresh: it reads vectors that were
+# written whenever the last pass ran. Measured on the deploying estate before
+# this check existed: 25 of 51 files in one actively edited checkout had drifted
+# from what search answered with, and nothing in the output said so. An agent
+# cannot see a `file:line` and know it is out of date, so the wrapper has to say
+# it. A stale count of 0 must stay silent (no noise on a healthy index).
+cat > "$mock/curl" <<'MOCKCURL'
+#!/usr/bin/env bash
+# /status is the only thing the wrapper asks for; anything else is a test bug.
+case "$*" in
+  *"/status"*) printf '%s' "${MOCK_STATUS_JSON:-{\"stale_count\":0}}" ;;
+  *) printf '{}' ;;
+esac
+MOCKCURL
+chmod +x "$mock/curl"
+ln -sf "$mock/curl" "$tmp/curl"
+
+results <<JSON
+[{"file_path":"a.py","start_line":1,"end_line":2,"score":0.9}]
+JSON
+MOCK_STATE=workspace MOCK_PROJECT_NAME=myproj SCOPE_BIN="$tmp/scoped" SCOPE_CALLS="$tmp/scope_calls" \
+  MOCK_STATUS_JSON='{"stale_count":3,"stale":[{"path":"/repos/a","why":"file count 3 -> 4"}]}' \
+  PATH="$tmp:$PATH" "$tmp/grepai-ctx" -n 2 "where" >"$tmp/out_stale" 2>&1 || true
+grep -q 'drift' "$tmp/out_stale" || fail "a stale workspace search said nothing about drift: $(cat "$tmp/out_stale")"
+grep -q '3' "$tmp/out_stale" || fail "the stale count was not disclosed: $(cat "$tmp/out_stale")"
+
+# A clean index must not grow a warning, or the warning stops meaning anything.
+MOCK_STATE=workspace MOCK_PROJECT_NAME=myproj SCOPE_BIN="$tmp/scoped" SCOPE_CALLS="$tmp/scope_calls" \
+  MOCK_STATUS_JSON='{"stale_count":0}' \
+  PATH="$tmp:$PATH" "$tmp/grepai-ctx" -n 2 "where" >"$tmp/out_clean" 2>&1 || true
+grep -q 'drift' "$tmp/out_clean" && fail "a clean index printed a drift warning: $(cat "$tmp/out_clean")"
+
+# An unreachable indexer must not be reported as a clean index: unknown is a
+# different state from zero, and only one of them means "trust this".
+MOCK_STATE=workspace MOCK_PROJECT_NAME=myproj SCOPE_BIN="$tmp/scoped" SCOPE_CALLS="$tmp/scope_calls" \
+  MOCK_STATUS_JSON='MOCK_STATUS_UNREADABLE' \
+  PATH="$tmp:$PATH" "$tmp/grepai-ctx" -n 2 "where" >"$tmp/out_unknown" 2>&1 || true
+grep -q 'index drift unknown' "$tmp/out_unknown" \
+  || fail "an unreadable index state was reported as clean: $(cat "$tmp/out_unknown")"
 
 echo 'grepai-ctx tests passed'

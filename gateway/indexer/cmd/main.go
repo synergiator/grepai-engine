@@ -116,9 +116,17 @@ func newMux(ix *indexer.Indexer) *http.ServeMux {
 			"interval":    s.Interval.String(),
 			"indexing":    s.Indexing,
 			"queue_depth": s.QueueDepth,
+			// stale_count is always present and the list only when non-empty:
+			// an operator needs to see the number even on a healthy index (an
+			// absent key reads as "the check is not running"), while an empty
+			// array on every scrape is noise.
+			"stale_count": s.StaleCount,
 		}
 		if s.Current != "" {
 			out["current"] = s.Current
+		}
+		if len(s.StaleRepos) > 0 {
+			out["stale"] = s.StaleRepos
 		}
 		var roots []rootsJSON
 		for _, rt := range s.Roots {

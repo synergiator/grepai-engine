@@ -73,6 +73,7 @@ func newTestIndexer(t *testing.T, root string, mode Mode) (*Indexer, string) {
 			StatePath:         filepath.Join(dir, "state", "completed"),
 			IndexedPath:       filepath.Join(dir, "state", "index-meta.json"),
 			QueuePath:         filepath.Join(dir, "state", "queue.json"),
+			StateRecordPath:   filepath.Join(dir, "state", "index-state.json"),
 			MaxPassAttempts:   3,
 			QdrantEndpoint:    srv.URL,
 			QdrantPort:        6334,

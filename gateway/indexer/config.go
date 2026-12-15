@@ -78,6 +78,12 @@ type Config struct {
 	// IndexedPath and QueuePath persist completed and pending repository passes.
 	IndexedPath string
 	QueuePath   string
+	// StateRecordPath holds the working-tree fingerprint each repository was
+	// last indexed at, so a repository edited after its pass can be told apart
+	// from one whose index is still current. Absent, every repository is stale
+	// once and then records itself: the cost of shipping this feature is one
+	// full sweep of passes, not a permanent one.
+	StateRecordPath string
 	// MaxPassAttempts is the number of failures before a pass yields its rank.
 	MaxPassAttempts int
 
@@ -164,6 +170,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg.StatePath = filepath.Join(home, ".grepai", "index-completed")
 	cfg.IndexedPath = filepath.Join(home, ".grepai", "index-meta.json")
 	cfg.QueuePath = filepath.Join(home, ".grepai", "index-queue.json")
+	cfg.StateRecordPath = filepath.Join(home, ".grepai", "index-state.json")
 
 	if v := strings.TrimSpace(getenv("INDEXER_QDRANT_PORT")); v != "" {
 		n, err := strconv.Atoi(v)
