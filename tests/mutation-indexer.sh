@@ -15,7 +15,22 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 pkg="$root/gateway/indexer"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# A mutant left applied by an interrupted run silently changes what every later
+# case proves: the case that owns it reports a broken anchor and the rest run
+# against mutated source. Keep a pristine copy of each file the harness mutates
+# and restore it on exit, whatever the exit path.
+pristine="$work/pristine"
+mkdir -p "$pristine"
+for f in indexer.go stale.go stale_store.go attribution.go discover.go queue.go registry.go qdrant.go watch.go config.go cmd/main.go; do
+  src="$root/gateway/indexer/$f"
+  [[ -f "$src" ]] && mkdir -p "$pristine/$(dirname "$f")" && cp "$src" "$pristine/$f"
+done
+restore_all() {
+  (cd "$pristine" && find . -type f -print0) | while IFS= read -r -d '' rel; do
+    cp "$pristine/${rel#./}" "$root/gateway/indexer/${rel#./}"
+  done
+}
+trap 'restore_all; rm -rf "$work"' EXIT
 
 failures=0
 
@@ -218,12 +233,10 @@ mutate indexer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
 old="""	ix.stateMu.Lock()
-	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution
-	ix.stateMu.Unlock()"""
+	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution"""
 assert old in t, "state read not found"
 open(p,"w").write(t.replace(old,"""	ix.mu.Lock()
-	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution
-	ix.mu.Unlock()"""))
+	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution""",1))
 ' TestStatusAnswersDuringAReconcile "status blocks on the reconcile lock"
 
 # --- pass attribution (sysagents-8j5) --------------------------------------
@@ -338,6 +351,66 @@ open(p,"w").write(t.replace(old,"""	if false {
 		return " attribution=no-embeds"
 	}"""))
 ' TestLogDistinguishesAnEmptyPassFromACleanOne "an empty pass rendered as a clean measured pass"
+
+# --- drift detection ---------------------------------------------------------
+# The behaviours a later edit is most likely to remove: the per-file mtime in
+# the digest (a same-length edit goes unnoticed without it), the exclusion of
+# the indexer's own state (without it every repository looks changed the moment
+# it is indexed), the no-record rule (an absent record is not "current"), and
+# the prune call in the reconcile (the state file would grow with deleted
+# worktrees and a reappearing path would inherit a fingerprint it never earned).
+
+mutate stale.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		digest.Write([]byte(strconv.FormatInt(mtime, 10)))"""
+assert old in t, "per-file mtime write not found"
+open(p,"w").write(t.replace(old,"""		_ = mtime""",1))
+' TestFingerprintDetectsEditThatKeepsTheNewestMtime "per-file mtime dropped from the fingerprint digest"
+
+mutate stale.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	excluded[".grepai"] = true"""
+assert old in t, "state exclusion not found"
+open(p,"w").write(t.replace(old,"",1))
+' TestFingerprintIgnoresIndexerOwnState "the indexer own state counted as repository content"
+
+mutate stale_store.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		return true, "no fingerprint recorded for this repository yet", nil"""
+assert old in t, "no-record branch not found"
+open(p,"w").write(t.replace(old,"""		return false, "", nil""",1))
+' TestStaleWithNoRecordIsStale "an unrecorded repository reported as current"
+
+mutate indexer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	if err := state.prune(admitted2); err != nil {
+		return res, fmt.Errorf("prune index state: %w", err)
+	}"""
+assert old in t, "prune call not found"
+open(p,"w").write(t.replace(old,"""	_ = admitted2""",1))
+' TestReconcilePrunesFingerprintsOfRemovedRepositories "the reconcile stopped pruning removed repositories"
+
+mutate indexer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""		if !isStale {
+			continue
+		}"""
+assert old in t, "drift guard not found"
+open(p,"w").write(t.replace(old,"",1))
+' TestReconcileDoesNotReindexUnchangedRepository "every repository enqueued regardless of drift"
+
+mutate indexer.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old="""	detectDrift := state.usable()"""
+assert old in t, "drift gate not found"
+open(p,"w").write(t.replace(old,"""	detectDrift := true""",1))
+' TestUnrecordableFingerprintDoesNotLoopForever "drift detection left running with nowhere to record"
 
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)" >&2

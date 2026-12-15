@@ -37,14 +37,15 @@ func newHandlerIndexer(t *testing.T, root string, mode indexer.Mode) *indexer.In
 	t.Cleanup(srv.Close)
 
 	ix, err := indexer.New(indexer.Config{
-		Workspace:     "code",
-		Roots:         []indexer.Root{{Path: root, Mode: mode}},
-		RegistryPath:  filepath.Join(dir, "state", "workspace.yaml"),
-		PassHomeDir:   filepath.Join(dir, "state", "passes"),
-		AllowlistPath: filepath.Join(dir, "state", "allow"),
-		StatePath:     filepath.Join(dir, "state", "completed"),
-		IndexedPath:   filepath.Join(dir, "state", "index-meta.json"),
-		QueuePath:     filepath.Join(dir, "state", "queue.json"),
+		Workspace:       "code",
+		Roots:           []indexer.Root{{Path: root, Mode: mode}},
+		RegistryPath:    filepath.Join(dir, "state", "workspace.yaml"),
+		PassHomeDir:     filepath.Join(dir, "state", "passes"),
+		AllowlistPath:   filepath.Join(dir, "state", "allow"),
+		StatePath:       filepath.Join(dir, "state", "completed"),
+		IndexedPath:     filepath.Join(dir, "state", "index-meta.json"),
+		QueuePath:       filepath.Join(dir, "state", "queue.json"),
+		StateRecordPath: filepath.Join(dir, "state", "index-state.json"),
 
 		MaxPassAttempts: 1,
 		QdrantEndpoint:  srv.URL,

@@ -56,6 +56,13 @@ type Indexer struct {
 	// status surface can answer "was this index assembled from more than one
 	// source" without re-reading the adapter.
 	attribution PassAttribution
+	// stale is the repository set the last reconcile found drifted from its
+	// recorded fingerprint, kept so /status can report drift without walking
+	// 352k files on every scrape.
+	stale []StaleRepo
+	// staleDisabledLogged keeps a missing state path from logging on every
+	// two-minute reconcile.
+	staleDisabledLogged bool
 }
 
 // setRunState records the outcome of a reconcile under stateMu, so a status
@@ -76,6 +83,15 @@ func (ix *Indexer) setRunStateAttribution(a PassAttribution) {
 	ix.stateMu.Lock()
 	defer ix.stateMu.Unlock()
 	ix.attribution = a
+}
+
+// setRunStateStale records the drifted repositories the last reconcile found.
+// Kept separate from the pass outcome: a cycle can find drift and run no pass,
+// or run a pass and find no further drift, and /status has to report both.
+func (ix *Indexer) setRunStateStale(stale []StaleRepo) {
+	ix.stateMu.Lock()
+	defer ix.stateMu.Unlock()
+	ix.stale = stale
 }
 
 // New builds an indexer and resolves the grepai binary once, failing early if
@@ -106,6 +122,12 @@ type ReconcileResult struct {
 	QueueDepth  int
 	PassIndexed string
 	PassFailed  string
+	// Stale names the repositories whose working tree no longer matches the
+	// fingerprint recorded at their last pass, and is the count behind the
+	// status field of the same name. A stale repository is enqueued, so this
+	// is what the reconcile noticed this cycle, not what will remain stale
+	// after the passes run.
+	Stale []StaleRepo
 	// Attribution is which provider served the pass just run, measured by
 	// diffing the adapter's cumulative counters around it. Unknown when no
 	// pass ran or the adapter could not be scraped.
@@ -200,6 +222,70 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 			queueChanged = true
 		}
 	}
+	// A repository that has been indexed is not therefore current. Nothing else
+	// in this process notices a file edited in place: the inotify fast path
+	// watches directory boundaries and stops at each repository root, so an
+	// edit inside a checkout produces no event at all, and the enqueue above
+	// skips anything already in the completion map.
+	//
+	// Measured on the deploying estate before this existed: 25 of 51 files in
+	// the grepai-engine checkout had drifted from what search answered with,
+	// and passes recorded over 72 hours were almost entirely "repository
+	// appeared" rather than "repository changed".
+	//
+	// The sweep costs one stat walk per repository - 2.3 s for 321
+	// repositories and 352k files - so it fits inside a 2-minute reconcile.
+	// Enqueuing only the changed ones keeps the cost of an unchanged estate at
+	// the walk alone, because grepai then skips unchanged files by content
+	// hash.
+	// A detector that cannot remember what it saw is a reindex loop, not a
+	// detector: every repository would read as permanently stale and be
+	// re-embedded on every cycle. So the sweep runs only when the state can
+	// actually be persisted, and says so in the log when it is disabled.
+	state, err := loadIndexState(ix.cfg.StateRecordPath)
+	if err != nil {
+		return res, fmt.Errorf("read index state: %w", err)
+	}
+	staleRepos := make([]StaleRepo, 0)
+	detectDrift := state.usable()
+	if !detectDrift && !ix.staleDisabledLogged {
+		log.Printf("indexer: drift detection disabled: no index-state path configured")
+		ix.staleDisabledLogged = true
+	}
+	for _, repo := range repos {
+		if !detectDrift {
+			break
+		}
+		// A repository still waiting for its first pass has no fingerprint to
+		// compare against; it is queued already and counting it as stale would
+		// make the number measure the initial backfill instead of drift.
+		if _, indexedAlready := indexed[repo.Path]; !indexedAlready {
+			continue
+		}
+		isStale, why, staleErr := state.stale(repo.Path, ix.cfg.ExcludeDirs)
+		if staleErr != nil {
+			// One unreadable repository must not stop the sweep: it is reported
+			// and the rest are still checked.
+			log.Printf("indexer: fingerprint %s: %v", repo.Path, staleErr)
+			continue
+		}
+		if !isStale {
+			continue
+		}
+		staleRepos = append(staleRepos, StaleRepo{Path: repo.Path, Why: why})
+		if queue.enqueue(repo.Path, "stale") {
+			queueChanged = true
+		}
+	}
+	admittedPaths := make([]string, 0, len(repos))
+	for _, repo := range repos {
+		admittedPaths = append(admittedPaths, repo.Path)
+	}
+	if err := state.prune(admittedPaths); err != nil {
+		return res, fmt.Errorf("prune index state: %w", err)
+	}
+	res.Stale = staleRepos
+	ix.setRunStateStale(staleRepos)
 	// Persist ranks before starting a pass so a shutdown can't lose pending work.
 	//
 	// This write is a full-file replace, so it must interlock with Prioritise:
@@ -222,6 +308,14 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 				if _, ok := indexed[repo.Path]; !ok {
 					queue.enqueue(repo.Path, "discover")
 				}
+			}
+			// Replay the stale verdicts onto the fresh read for the same
+			// reason: a repository edited since its pass must be queued even
+			// if a priority jump rewrote the file while this cycle was walking
+			// fingerprints. Re-deciding is cheap (the fingerprints were just
+			// computed) and avoids re-walking the estate a second time.
+			for _, stale := range staleRepos {
+				queue.enqueue(stale.Path, "stale")
 			}
 			err = writeQueue(ix.cfg.QueuePath, queue)
 		}
@@ -285,6 +379,24 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 	indexed[item.Path] = time.Now()
 	if err := writeIndexJSON(ix.cfg.IndexedPath, indexed); err != nil {
 		return res, fmt.Errorf("record pass completion: %w", err)
+	}
+	// Record what the pass just indexed, so the next sweep compares against
+	// this tree instead of reporting the same drift forever. The fingerprint is
+	// taken AFTER the pass, from the tree grepai read: taking it before would
+	// record a state the pass never saw, and taking it only on success keeps a
+	// failed pass from claiming the tree is current.
+	if passInfo, fpErr := fingerprintOf(item.Path, ix.cfg.ExcludeDirs); fpErr != nil {
+		log.Printf("indexer: fingerprint after pass for %s: %v", item.Path, fpErr)
+	} else {
+		stateAfter, stateErr := loadIndexState(ix.cfg.StateRecordPath)
+		if stateErr != nil {
+			log.Printf("indexer: record fingerprint for %s: %v", item.Path, stateErr)
+		} else if recErr := stateAfter.record(item.Path, passInfo); recErr != nil {
+			// A failed record costs one extra refresh on the next sweep, which
+			// is recoverable; failing the whole pass over it would spend an
+			// attempt and delay the work that already succeeded.
+			log.Printf("indexer: record fingerprint for %s: %v", item.Path, recErr)
+		}
 	}
 	if len(queue.Items) == 1 {
 		if err := recordCompletion(ix.cfg.StatePath, fingerprint(repos)); err != nil {
@@ -735,6 +847,12 @@ type Status struct {
 	// Known is false when it could not be measured, which is deliberately
 	// distinct from a single-provider pass.
 	Attribution PassAttribution
+	// StaleCount and StaleRepos are what the last reconcile found drifted from
+	// its recorded fingerprint. They answer "how much of this index no longer
+	// describes what is on disk" - the question "322 projects, 1.06M points"
+	// leaves open, and which an operator otherwise reads as "fresh".
+	StaleCount int
+	StaleRepos []StaleRepo
 }
 
 func (ix *Indexer) Status() Status {
@@ -748,18 +866,21 @@ func (ix *Indexer) Status() Status {
 
 	ix.stateMu.Lock()
 	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution
+	stale := ix.stale
 	ix.stateMu.Unlock()
 
 	s := Status{
-		Workspace:  ix.cfg.Workspace,
-		Roots:      ix.cfg.Roots,
-		Projects:   projs,
-		LastRun:    lastRun,
-		Indexing:   current != "",
-		Current:    current,
+		Workspace:   ix.cfg.Workspace,
+		Roots:       ix.cfg.Roots,
+		Projects:    projs,
+		LastRun:     lastRun,
+		Indexing:    current != "",
+		Current:     current,
 		Interval:    ix.cfg.ReconcileInterval,
 		VectorSize:  ix.cfg.VectorSize,
 		Attribution: attribution,
+		StaleCount:  len(stale),
+		StaleRepos:  stale,
 	}
 	if lastErr != nil {
 		s.LastError = lastErr.Error()
