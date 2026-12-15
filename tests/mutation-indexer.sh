@@ -446,6 +446,31 @@ open(p,'w').write(t.replace(old, '\treturn "stale"\n', 1))
 PYMUT
 )" TestReconcileRanksAProvenChangeAheadOfTheBackfill "the backfill queued as proven drift and overtook real changes"
 
+# The queue is persisted, so it outlives the binary that wrote it. Ranking was
+# changed to separate a proven change from an un-fingerprinted backfill, but a
+# queue written by the previous build still held 278 backfill entries labelled
+# "stale", and "move only when outranking" refused to correct them.
+mutate queue.go "$(cat <<'PYMUT'
+import sys
+p=sys.argv[1]; t=open(p).read()
+old = '\t\tif isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) {\n\t\t\tq.Items[idx].Reason = reason\n\t\t}\n'
+assert old in t, 'drift reason correction not found'
+open(p,'w').write(t.replace(old, '\t\t_ = path\n', 1))
+PYMUT
+)" TestQueueCorrectsARankThatIsNoLongerJustified "a persisted queue kept a stale label and the backfill overtook real changes"
+
+# The correction must stay confined to drift verdicts. Widening it rewrites the
+# reason of every repeated enqueue, which is how a burst of triggers turns into
+# a queue that reports the wrong cause.
+mutate queue.go "$(cat <<'PYMUT'
+import sys
+p=sys.argv[1]; t=open(p).read()
+old = 'if isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) {'
+assert old in t, 'drift-correction guard not found'
+open(p,'w').write(t.replace(old, 'if true {', 1))
+PYMUT
+)" TestQueueEnqueueIsIdempotentByPath "a repeated enqueue overwrote the reason it was queued with"
+
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)" >&2
   exit 1

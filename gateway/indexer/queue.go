@@ -143,10 +143,19 @@ func rankOf(reason string) int {
 // admit enqueues a repository at the position its reason earns, returning
 // whether it was newly added.
 //
-// An item already queued is moved only when the new reason outranks the reason
-// it was queued with, so a loop that re-detects the same drift does not keep
-// rewriting the queue, and a priority request is never downgraded by a later
-// sweep. The attempt count and last error travel with a moved item.
+// An item already queued is moved when the new reason outranks the reason it
+// holds, so a human request is never downgraded by a later sweep and a sweep
+// that re-detects the same drift does not rewrite the queue every cycle.
+//
+// A lower rank is left alone, with one exception: a drift verdict may correct a
+// stale label. The queue is persisted and outlives the binary that wrote it, so
+// an item can carry a reason the current evidence no longer supports -- a
+// backfill repository queued as proven drift by an older build -- and leaving
+// that label would let it keep overtaking real changes forever. The correction
+// only applies between drift verdicts, so two triggers of similar weight still
+// leave each other's labels untouched. The attempt count, last error and
+// arrival order are preserved: a correction changes what the item claims, not
+// how far along it is or where it sits among its peers.
 func (q *Queue) admit(path, reason string) bool {
 	idx := q.index(path)
 	if idx < 0 {
@@ -154,6 +163,9 @@ func (q *Queue) admit(path, reason string) bool {
 		return true
 	}
 	if rankOf(reason) <= rankOf(q.Items[idx].Reason) {
+		if isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) {
+			q.Items[idx].Reason = reason
+		}
 		return false
 	}
 	item := q.Items[idx]
@@ -162,6 +174,14 @@ func (q *Queue) admit(path, reason string) bool {
 	item.Queued = time.Now()
 	q.insertByRank(item)
 	return false
+}
+
+// isStaleReason reports whether reason is a drift verdict rather than a
+// discovery, an event, or a human request. Only these two describe the same
+// question -- has this repository's tree moved since its pass -- so only they
+// can correct each other's label.
+func isStaleReason(reason string) bool {
+	return reason == "stale" || reason == "stale-baseline"
 }
 
 // insertByRank places item after every item of equal or higher rank, so the
