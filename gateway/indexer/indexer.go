@@ -272,8 +272,15 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 		if !isStale {
 			continue
 		}
-		staleRepos = append(staleRepos, StaleRepo{Path: repo.Path, Why: why})
-		if queue.enqueue(repo.Path, "stale") {
+		verdict := StaleRepo{Path: repo.Path, Why: why}
+		staleRepos = append(staleRepos, verdict)
+		// A repository that has never been fingerprinted is stale-but-unproven:
+		// nothing shows its tree changed, it is only missing a record. Queued
+		// under its own reason so it can never outrank a tree that provably
+		// moved. Without the distinction the first sweep after this feature
+		// shipped queued all 322 already-indexed repositories and put a live
+		// edit behind ~11 hours of passes that had nothing to do.
+		if queue.enqueue(repo.Path, verdict.queueReason()) {
 			queueChanged = true
 		}
 	}
@@ -315,7 +322,7 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 			// fingerprints. Re-deciding is cheap (the fingerprints were just
 			// computed) and avoids re-walking the estate a second time.
 			for _, stale := range staleRepos {
-				queue.enqueue(stale.Path, "stale")
+				queue.enqueue(stale.Path, stale.queueReason())
 			}
 			err = writeQueue(ix.cfg.QueuePath, queue)
 		}

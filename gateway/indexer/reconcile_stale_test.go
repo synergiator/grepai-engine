@@ -247,3 +247,81 @@ func TestReconcilePrunesFingerprintsOfRemovedRepositories(t *testing.T) {
 		t.Fatalf("an admitted repository lost its fingerprint:\n%s", after)
 	}
 }
+
+// TestReconcileRanksAProvenChangeAheadOfTheBackfill is the ordering the live
+// deployment made urgent.
+//
+// Shipped drift detection found 322 repositories with no fingerprint and
+// queued all of them, so a repository edited afterwards was appended behind
+// them and its refresh waited on ~293 passes that had nothing to do --
+// measured at about 11 hours.
+//
+// The two cases are genuinely different and are modelled separately here: a
+// repository the sweep has a fingerprint for and whose tree provably moved,
+// versus one that has no fingerprint only because this feature never recorded
+// one. Both need a pass; only the first is evidence of drift.
+func TestReconcileRanksAProvenChangeAheadOfTheBackfill(t *testing.T) {
+	root := t.TempDir()
+	names := []string{"aaa-baseline", "bbb-baseline", "zzz-changed"}
+	for _, name := range names {
+		repo := filepath.Join(root, name)
+		mkRepo(t, repo)
+		writeFile(t, filepath.Join(repo, "a.go"), "package a\n", time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+	}
+	ix, dir := newTestIndexer(t, root, ModeAuto)
+
+	// One pass per reconcile, so give every repository its pass first.
+	for i := 0; i < len(names); i++ {
+		if _, err := ix.Reconcile(context.Background()); err != nil {
+			t.Fatalf("Reconcile %d: %v", i+1, err)
+		}
+	}
+	if calls := readCalls(t, dir); len(calls) != len(names) {
+		t.Fatalf("grepai invoked %d times, want %d", len(calls), len(names))
+	}
+
+	// Drop the record for the two baseline repositories only: that is the state
+	// of a deployment mid-backfill, where some repositories have been
+	// fingerprinted and the rest are still waiting for a first pass.
+	st, err := loadIndexState(ix.cfg.StateRecordPath)
+	if err != nil {
+		t.Fatalf("load index state: %v", err)
+	}
+	for _, name := range names[:2] {
+		delete(st.Repos, fingerprintKey(filepath.Join(root, name)))
+	}
+	if err := st.save(); err != nil {
+		t.Fatalf("save index state: %v", err)
+	}
+
+	// The third repository is fingerprinted AND its tree moved: proven drift.
+	writeFile(t, filepath.Join(root, "zzz-changed", "a.go"), "package b\n", time.Date(2026, 12, 15, 23, 0, 0, 0, time.UTC))
+
+	res, err := ix.Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.Indexed || !strings.HasSuffix(res.PassIndexed, "/zzz-changed") {
+		t.Fatalf("the pass ran for %q, want the repository that provably changed: it must precede the backfill", res.PassIndexed)
+	}
+
+	q, err := readQueue(ix.cfg.QueuePath)
+	if err != nil {
+		t.Fatalf("read queue: %v", err)
+	}
+	if len(q.Items) != 2 {
+		t.Fatalf("queue holds %d items, want the two baseline repositories: %+v", len(q.Items), q.Items)
+	}
+	for _, item := range q.Items {
+		if item.Reason != "stale-baseline" {
+			t.Fatalf("baseline item %q carries reason %q, want %q so it can never outrank a proven change",
+				item.Path, item.Reason, "stale-baseline")
+		}
+	}
+	if !strings.HasSuffix(q.Items[0].Path, "/aaa-baseline") {
+		t.Fatalf("baseline order was not preserved: head = %q", q.Items[0].Path)
+	}
+	if calls := readCalls(t, dir); len(calls) != len(names)+1 {
+		t.Fatalf("grepai invoked %d times, want %d (one per repository plus the changed one)", len(calls), len(names)+1)
+	}
+}

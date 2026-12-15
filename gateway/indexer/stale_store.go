@@ -78,7 +78,7 @@ func (st *indexState) stale(repo string, exclude []string) (bool, string, error)
 	key := fingerprintKey(repo)
 	recorded, ok := st.Repos[key]
 	if !ok {
-		return true, "no fingerprint recorded for this repository yet", nil
+		return true, whyUnrecorded, nil
 	}
 	if !statRepo(repo) {
 		// A vanished repository is Discover's to drop, not a content change to
