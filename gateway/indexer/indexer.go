@@ -63,6 +63,11 @@ type Indexer struct {
 	// staleDisabledLogged keeps a missing state path from logging on every
 	// two-minute reconcile.
 	staleDisabledLogged bool
+	// copied, embedded are what the most recent pass got from adopt versus what
+	// it had to embed. Kept for the same reason as attribution: a pass that
+	// copied 900 files is the feature working, and it is otherwise
+	// indistinguishable from a pass that embedded 900 files slowly.
+	copied, embedded int
 }
 
 // setRunState records the outcome of a reconcile under stateMu, so a status
@@ -83,6 +88,16 @@ func (ix *Indexer) setRunStateAttribution(a PassAttribution) {
 	ix.stateMu.Lock()
 	defer ix.stateMu.Unlock()
 	ix.attribution = a
+}
+
+// setRunStateCopy records what the last pass copied versus embedded.
+//
+// Separate lock acquisition from the other setters because it is written at a
+// different point in the pass (before grepai runs, when the copy is known).
+func (ix *Indexer) setRunStateCopy(copied, embedded int) {
+	ix.stateMu.Lock()
+	defer ix.stateMu.Unlock()
+	ix.copied, ix.embedded = copied, embedded
 }
 
 // setRunStateStale records the drifted repositories the last reconcile found.
@@ -132,6 +147,11 @@ type ReconcileResult struct {
 	// diffing the adapter's cumulative counters around it. Unknown when no
 	// pass ran or the adapter could not be scraped.
 	Attribution PassAttribution
+	// PassCopied and PassEmbedded split the work of the pass just run into what
+	// adopt supplied from the parent index and what still had to be embedded.
+	// Both zero when the pass did not come from an adopted copy, which is the
+	// ordinary case.
+	PassCopied, PassEmbedded int
 }
 
 // Reconcile updates the search registry and runs at most one pending pass.
@@ -145,6 +165,7 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 		// could not be measured, which is itself the finding.
 		if res.Indexed {
 			ix.setRunStateAttribution(res.Attribution)
+			ix.setRunStateCopy(res.PassCopied, res.PassEmbedded)
 		}
 		ix.setRunState(runErr, "")
 	}()
@@ -218,7 +239,10 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 		}
 	}
 	for _, repo := range repos {
-		if _, ok := indexed[repo.Path]; !ok && queue.enqueue(repo.Path, "discover") {
+		if _, ok := indexed[repo.Path]; ok {
+			continue
+		}
+		if queue.enqueue(repo.Path, discoveryReason(repo.Path, indexed)) {
 			queueChanged = true
 		}
 	}
@@ -317,7 +341,10 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 			})
 			for _, repo := range repos {
 				if _, ok := indexed[repo.Path]; !ok {
-					queue.enqueue(repo.Path, "discover")
+					// Same reason as the pass above: this is a re-derivation of
+					// the same edits against a fresh read, so a literal here
+					// would silently downgrade a worktree queued as "worktree".
+					queue.enqueue(repo.Path, discoveryReason(repo.Path, indexed))
 				}
 			}
 			// Replay the stale verdicts onto the fresh read for the same
@@ -363,6 +390,20 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 	if addrErr == nil {
 		countsBefore, addrErr = scrapeProviders(ctx, scrapeClient, metricsAddr)
 	}
+
+	// A worktree is usually a byte-identical copy of its parent, so embedding it
+	// from scratch pays again for vectors the collection already holds. adopt
+	// copies what the parent has - measured on the live indexer, a pass over an
+	// already-indexed repository reports "0 reindexed", so points that are
+	// already there ARE skipped - which turns a fresh checkout's pass into
+	// "embed only what diverged".
+	//
+	// Best-effort by construction: adopt is an optimisation, and a pass that
+	// fails because a copy could not run would be strictly worse than the
+	// behaviour before this existed. A non-worktree is refused by the same call,
+	// which is why there is no separate is-a-worktree test here: the refusal IS
+	// the check, and duplicating it would be a second source of truth.
+	res.PassCopied, res.PassEmbedded = ix.adoptBeforePass(ctx, admitted[item.Path], indexed)
 
 	if err := ix.runPass(ctx, admitted[item.Path]); err != nil {
 		// A cancelled pass is a fault of the repository, not of the process.
@@ -431,6 +472,92 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 		}
 	}
 	return res, nil
+}
+
+// discoveryReason is the queue reason for a repository that has never been
+// indexed.
+//
+// A newly discovered worktree is queued at the worktree rank rather than as
+// plain discovery, because the two cases differ in who is waiting: a worktree is
+// someone who just created a checkout and is about to search it, while a
+// discovery is usually just a root being rescanned. Without the distinction a
+// new checkout waits behind the ~167-entry backfill like any other discovery.
+//
+// Shared by both enqueue sites in Reconcile - the initial pass and the
+// re-derivation under queueMu - because they must agree: that pair already
+// duplicates its filters, and a literal in one of them downgrades the other's
+// decision.
+func discoveryReason(path string, indexed map[string]time.Time) string {
+	parent, isWorktree := worktreeParentPath(path)
+	if !isWorktree {
+		return "discover"
+	}
+	// The rank is only earned when there is something to copy. A worktree that
+	// is discovered in the same sweep as its own parent has no vectors to adopt
+	// yet, so jumping ahead of the parent would make adopt copy nothing and
+	// then clear the fingerprint of a tree that was about to be indexed anyway -
+	// strictly worse than plain discovery. Measured: ranking it top
+	// unconditionally put the worktree ahead of the parent it copies FROM.
+	if _, parentIndexed := indexed[parent]; !parentIndexed {
+		return "discover"
+	}
+	return "worktree"
+}
+
+// adoptBeforePass copies an existing parent index onto a worktree before the
+// pass that would otherwise re-embed the whole tree.
+//
+// Every outcome still ends in a pass that has to run - copied, partly copied, or
+// refused as not-a-worktree - so a failure here is logged and swallowed rather
+// than returned. The counts are reported for the status surface, where they are
+// the only evidence that the saving is real: a pass that copied 900 files and
+// embedded 100 looks identical, from outside, to one that embedded all 1000.
+//
+// The names come from the registry, so a worktree whose parent is not a known
+// project is refused rather than guessed - the same rule the manual path uses.
+func (ix *Indexer) adoptBeforePass(ctx context.Context, repo Repo, indexed map[string]time.Time) (copied, embedded int) {
+	if ctx.Err() != nil {
+		return 0, 0
+	}
+	// Only the FIRST pass over a worktree can copy anything, and a repeat costs
+	// a full scroll of the parent to learn that. Measured on the live index: one
+	// 1000-point page with vectors takes ~0.9s and the largest parent holds
+	// 13,468 points, so re-adopting a finished worktree would spend ~13s per
+	// pass reproducing its own work. The completion record already answers
+	// "has this worktree been passed" without asking the collection.
+	//
+	// The record is written after every pass, including one that was itself an
+	// adopt, so this is exactly "no pass has run here yet" and not a proxy for
+	// "nothing changed".
+	if _, alreadyPassed := indexed[repo.Path]; alreadyPassed {
+		return 0, 0
+	}
+	res, err := ix.AdoptWorktree(repo.Path, "")
+	if err != nil {
+		// Expected for the overwhelming majority of repositories: they are not
+		// worktrees. Logged at one line so a real failure is still visible
+		// without flooding the log with one entry per ordinary pass.
+		if !isNotAWorktree(err) {
+			log.Printf("indexer: adopt %s: %v", repo.Path, err)
+		}
+		return 0, 0
+	}
+	if res.Copied > 0 || res.Embedded > 0 {
+		log.Printf("indexer: pass for %s starts from %d copied point(s), %d file(s) to embed",
+			repo.Path, res.Copied, res.Embedded)
+	}
+	return res.Copied, res.Embedded
+}
+
+// isNotAWorktree reports whether an adopt error is the ordinary "this is just a
+// repository" refusal rather than a fault.
+//
+// Matched on the message because resolveProjectNames returns it as a plain
+// error; a sentinel would be better and is a larger change than this feature
+// warrants, so the coupling is named here rather than left implicit in a log
+// filter somewhere else.
+func isNotAWorktree(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "is not a worktree")
 }
 
 func (ix *Indexer) invokeGrepaiIndex(ctx context.Context, home string, own Ownership) error {
@@ -858,6 +985,11 @@ type Status struct {
 	// Known is false when it could not be measured, which is deliberately
 	// distinct from a single-provider pass.
 	Attribution PassAttribution
+	// PassCopied and PassEmbedded split the most recent pass's work into what
+	// adopt supplied from the parent index and what still had to be embedded.
+	// Both zero means the pass was not an adopted copy, which is the ordinary
+	// case for a non-worktree.
+	PassCopied, PassEmbedded int
 	// StaleCount and StaleRepos are what the last reconcile found drifted from
 	// its recorded fingerprint. They answer "how much of this index no longer
 	// describes what is on disk" - the question "322 projects, 1.06M points"
@@ -877,21 +1009,24 @@ func (ix *Indexer) Status() Status {
 
 	ix.stateMu.Lock()
 	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution
+	copied, embedded := ix.copied, ix.embedded
 	stale := ix.stale
 	ix.stateMu.Unlock()
 
 	s := Status{
-		Workspace:   ix.cfg.Workspace,
-		Roots:       ix.cfg.Roots,
-		Projects:    projs,
-		LastRun:     lastRun,
-		Indexing:    current != "",
-		Current:     current,
-		Interval:    ix.cfg.ReconcileInterval,
-		VectorSize:  ix.cfg.VectorSize,
-		Attribution: attribution,
-		StaleCount:  len(stale),
-		StaleRepos:  stale,
+		Workspace:    ix.cfg.Workspace,
+		Roots:        ix.cfg.Roots,
+		Projects:     projs,
+		LastRun:      lastRun,
+		Indexing:     current != "",
+		Current:      current,
+		Interval:     ix.cfg.ReconcileInterval,
+		VectorSize:   ix.cfg.VectorSize,
+		Attribution:  attribution,
+		PassCopied:   copied,
+		PassEmbedded: embedded,
+		StaleCount:   len(stale),
+		StaleRepos:   stale,
 	}
 	if lastErr != nil {
 		s.LastError = lastErr.Error()
