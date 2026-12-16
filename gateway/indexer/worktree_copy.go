@@ -393,18 +393,27 @@ func buildCopyBatchSkipping(parentPoints []map[string]any, parentName, childName
 		rel := strings.TrimPrefix(parentPath, parentPrefix)
 		childPath := filepath.Join(worktreePath, filepath.FromSlash(rel))
 
-		if alreadyPresent[rel] {
-			// The child already indexes this file; copying it again would
-			// duplicate chunks rather than improve the index.
-			continue
-		}
-
 		parentHash, _ := pts[0]["file_hash"].(string)
-		// A point with no recorded hash is rejected by the identity check below
-		// without a special case: an absent hash can never equal a real digest,
-		// so the file is skipped and counted for embedding.
+		// Identity is checked BEFORE the already-present skip, because the two
+		// answer different questions and the skip used to answer for both.
+		//
+		// "The child has points for this path" does not mean they describe the
+		// file that is there now: a worktree that was adopted once and then
+		// worked in has points for the OLD bytes. Skipping on presence alone
+		// reported need_embedding=0 for a file whose content differs from
+		// everything indexed, so no pass was owed and the divergence was
+		// invisible - the same failure as stamping the whole tree, one layer
+		// down. Measured: second adopt after one edit reported 0, not 1.
+		//
+		// A point with no recorded hash is rejected here without a special
+		// case: an absent hash can never equal a real digest.
 		if ok, _ := fileMatchesWorktree(childPath, parentHash); !ok {
 			skippedFiles++
+			continue
+		}
+		if alreadyPresent[rel] {
+			// The child already indexes exactly this content; copying it again
+			// would duplicate chunks rather than improve the index.
 			continue
 		}
 
@@ -538,21 +547,68 @@ func adoptWorktreeIndex(cfg Config, parentName, childName, worktreePath string) 
 		return res, fmt.Errorf("adopt: record pass completion: %w", err)
 	}
 
-	fp, err := fingerprintOf(worktreePath, cfg.ExcludeDirs)
-	if err != nil {
-		return res, fmt.Errorf("adopt: fingerprint worktree: %w", err)
-	}
-	state, err := loadIndexState(cfg.StateRecordPath)
-	if err != nil {
-		return res, fmt.Errorf("adopt: read index state: %w", err)
-	}
-	if err := state.record(worktreePath, fp); err != nil {
-		return res, fmt.Errorf("adopt: record fingerprint: %w", err)
+	// The fingerprint is deliberately NOT recorded when files were left behind.
+	//
+	// A copy is partial by construction: it carries only the files whose bytes
+	// match the parent, and reports the rest as need_embedding. Recording a
+	// fingerprint of the whole tree would claim the tree is current, and the
+	// drift sweep compares exactly that - so the divergent files would be
+	// embedded by no pass at all while the project answered searches with the
+	// parent's vectors for text it does not contain. Measured: stale() returned
+	// false immediately after adopting a tree with one diverged file.
+	//
+	// Leaving no record is the honest state ("nothing shows this worktree
+	// current") and it self-heals: the next reconcile finds it stale with the
+	// unrecorded reason and queues it at the backfill rank, behind repositories
+	// whose trees provably moved. A complete copy records the fingerprint
+	// normally, because then the stamp is true.
+	if res.Embedded == 0 {
+		fp, err := fingerprintOf(worktreePath, cfg.ExcludeDirs)
+		if err != nil {
+			return res, fmt.Errorf("adopt: fingerprint worktree: %w", err)
+		}
+		state, err := loadIndexState(cfg.StateRecordPath)
+		if err != nil {
+			return res, fmt.Errorf("adopt: read index state: %w", err)
+		}
+		if err := state.record(worktreePath, fp); err != nil {
+			return res, fmt.Errorf("adopt: record fingerprint: %w", err)
+		}
+	} else {
+		state, err := loadIndexState(cfg.StateRecordPath)
+		if err != nil {
+			return res, fmt.Errorf("adopt: read index state: %w", err)
+		}
+		if err := state.forget(worktreePath); err != nil {
+			return res, fmt.Errorf("adopt: clear fingerprint: %w", err)
+		}
+		// No queue write here, deliberately. Reconcile already queues a
+		// repository that is indexed but unrecorded, at the backfill rank, and
+		// it does so under queueMu - the lock adopt cannot hold while it is
+		// itself running inside a reconcile. Clearing the record is the whole
+		// contribution: it puts the worktree in the state that sweep exists to
+		// handle, and TestReconcileCompletesAWorktreeAdoptLeftPartiallyCopied pins
+		// that the hand-off actually happens.
 	}
 
 	log.Printf("indexer: adopted %s -> %s: %d points copied, %d file(s) still need embedding (of %d reviewed)",
 		parentName, childName, res.Copied, res.Embedded, res.FilesReviewed)
 	return res, nil
+}
+
+// forget drops a repository's fingerprint record.
+//
+// Used when a recorded fingerprint would describe a state that no pass ever
+// produced. Deleting the entry is the only honest option: the store has no
+// "partially current" representation, and inventing one would be a second
+// meaning for a field every other reader treats as "indexed at this tree".
+func (st *indexState) forget(repo string) error {
+	key := fingerprintKey(repo)
+	if _, ok := st.Repos[key]; !ok {
+		return nil
+	}
+	delete(st.Repos, key)
+	return st.save()
 }
 
 // projectPrefix is the payload prefix grepai uses for a project's points,
