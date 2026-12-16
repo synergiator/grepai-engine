@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -24,6 +25,14 @@ import (
 type qdrantClient struct {
 	baseURL string
 	http    *http.Client
+	// uploadLimit is the largest upsert body the server will accept, learned
+	// from its own refusal. Zero means "not yet known", in which case a first
+	// attempt is made and a too-large reply teaches the real value.
+	//
+	// Learned rather than configured because the limit belongs to the server
+	// (Qdrant's default is 32 MiB but it is configurable, and a proxy may impose
+	// its own). A hardcoded guess is wrong the moment either changes.
+	uploadLimit int
 }
 
 func newQdrantClient(endpoint string, port int) *qdrantClient {
@@ -160,6 +169,105 @@ func (q *qdrantClient) ensurePayloadIndex(name string) error {
 			name, resp.Status, strings.TrimSpace(string(body)))
 	}
 	return nil
+}
+
+// defaultUploadLimit is the batch size used before the server has told us its
+// own limit. Qdrant's default body ceiling is 32 MiB; this stays under it with
+// headroom, because the check is against marshalled JSON and a body one byte
+// over still fails.
+const defaultUploadLimit = 28 << 20
+
+// upsertPointsBounded writes points in as many requests as the server's upload
+// limit requires, learning that limit from a refusal.
+//
+// This exists because adopt used to serialise the whole copy into ONE request.
+// Measured against the live collection, a 1024-dimension vector serialises to
+// ~20 KB, so a 6,375-chunk worktree produced a ~520 MB body against a 32 MiB
+// limit - the copy failed every time on exactly the repositories it exists for,
+// and because adopt is best-effort the pass then embedded the whole tree anyway.
+//
+// Batching is by serialised SIZE rather than a fixed point count: the wire cost
+// of a point depends on its vector width and payload, so a count that fits today
+// breaks on a wider model or a larger chunk. Size is what the server constrains.
+func (q *qdrantClient) upsertPointsBounded(collection string, points []map[string]any) error {
+	for start := 0; start < len(points); {
+		limit := q.uploadLimit
+		if limit <= 0 {
+			limit = defaultUploadLimit
+		}
+		end := start
+		size := len(`{"points":[]}`)
+		for end < len(points) {
+			n := wireSize(points[end])
+			if end > start && size+n > limit {
+				break
+			}
+			size += n
+			end++
+		}
+		if end == start {
+			// A single point larger than the server will ever accept cannot be
+			// written, and retrying smaller would loop forever.
+			return fmt.Errorf("one point exceeds the %d-byte upload limit; cannot write it", limit)
+		}
+		err := q.upsertPoints(collection, points[start:end])
+		if err == nil {
+			start = end
+			continue
+		}
+		// A refusal that names the server's real limit is information, not a
+		// failure: adopt it and retry the same range with a batch that fits.
+		// Only the FIRST request carries the guess, so this converges in one
+		// extra attempt rather than degrading into a retry loop.
+		learned := parseUploadLimit(err.Error())
+		if learned <= 0 || (q.uploadLimit > 0 && learned >= q.uploadLimit) {
+			return err
+		}
+		q.uploadLimit = learned
+	}
+	return nil
+}
+
+// parseUploadLimit reads the byte ceiling out of a Qdrant size refusal:
+//
+//	JSON payload (519920804 bytes) is larger than allowed (limit: 33554432 bytes)
+//
+// Returns 0 when the message does not carry a limit, so a different failure is
+// never mistaken for a size hint.
+func parseUploadLimit(msg string) int {
+	const marker = "limit: "
+	i := strings.Index(msg, marker)
+	if i < 0 {
+		return 0
+	}
+	rest := msg[i+len(marker):]
+	end := strings.Index(rest, " bytes")
+	if end < 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(rest[:end]))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// wireSize is the serialised size of one point AS SENT, including the separating
+// comma.
+//
+// It measures wireRow(point) rather than the flat point, because that is what
+// the request body contains. Measuring the flat shape undercounts by the payload
+// wrapper and the nesting, so a batch sized from it still trips the server's
+// limit - the exact underestimate that made the learning retry loop fail.
+func wireSize(point map[string]any) int {
+	raw, err := json.Marshal(wireRow(point))
+	if err != nil {
+		// Charged pessimistically: upsertPoints will report the real encoding
+		// failure properly, and a small batch is harmless where an oversized one
+		// is a refused write.
+		return 1 << 20
+	}
+	return len(raw) + 1
 }
 
 // collectionNameFor mirrors grepai's own derivation: workspace_<name>.

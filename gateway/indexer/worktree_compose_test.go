@@ -257,6 +257,65 @@ func TestAdoptDoesNotReScrollTheParentOnEveryPass(t *testing.T) {
 	}
 }
 
+// TestAdoptSplitsACopyTooLargeForOneRequest pins the copy against the upload
+// limit that made it fail in production.
+//
+// adopt serialised the whole copy into ONE upsert. Qdrant refuses a body over
+// its limit with "JSON payload (519920804 bytes) is larger than allowed (limit:
+// 33554432 bytes)", so on a real worktree of a 6,375-chunk parent the copy
+// always failed - and because adopt is best-effort by design, the failure was
+// logged and the pass then embedded the whole tree anyway. The feature silently
+// did nothing on exactly the repositories it exists for, which is the most
+// expensive possible way for it to be wrong.
+//
+// The fake enforces a real body limit here rather than counting batches, so the
+// test is tied to the constraint that broke rather than to a chosen chunk size.
+func TestAdoptSplitsACopyTooLargeForOneRequest(t *testing.T) {
+	root := t.TempDir()
+	// Enough files that their serialised total is many times the limit below: a
+	// handful of points fit in 2 KB, so a small fixture would not exercise the
+	// split at all.
+	parent, wt := mkWorktreeOf(t, root, "FEATURE-1", 40)
+
+	// A limit that comfortably fits one point but not all forty, so a
+	// single-request copy is refused while a split one succeeds. Too small a
+	// limit would trip the "one point exceeds the limit" guard instead, which is
+	// a different test.
+	fq := &fakeQdrant{maxBodyBytes: 2000}
+	seedProjectPoints(t, fq, "parent", parent, 40)
+	srv := httptest.NewServer(fq.handler())
+	t.Cleanup(srv.Close)
+
+	ix, _ := newTestIndexer(t, root, ModeAuto)
+	ix.cfg.QdrantEndpoint = srv.URL
+	ix.qd = newQdrantClient(srv.URL, 6334)
+
+	var adopted bool
+	// Drive reconciles until an adopt for the worktree has been attempted.
+	for i := 0; i < 4 && !adopted; i++ {
+		if _, err := ix.Reconcile(context.Background()); err != nil {
+			t.Fatalf("reconcile %d: %v", i+1, err)
+		}
+		if st := ix.Status(); st.PassAdopted {
+			adopted = true
+		}
+	}
+	if !adopted {
+		t.Fatalf("adopt never succeeded against a server that refuses oversized bodies; "+
+			"a copy larger than the upload limit must be split into several requests (upserts accepted: %d)", fq.upserts)
+	}
+
+	// The worktree must hold the copied points, which is only possible if the
+	// copy was split: one request of this size is refused by the fake.
+	child := fq.projectPoints("code/" + filepath.Base(wt) + "/")
+	if len(child) == 0 {
+		t.Fatalf("no points landed under the worktree, so the copy failed rather than splitting (upserts accepted: %d)", fq.upserts)
+	}
+	if fq.upserts < 2 {
+		t.Errorf("the copy used %d upsert request(s); a copy larger than the limit must be split into more than one", fq.upserts)
+	}
+}
+
 // TestPassReportsHowMuchItCopied is the observability half of the composition.
 //
 // The saving is the whole reason adopt exists, and it is invisible: a pass that
