@@ -34,10 +34,12 @@ if [ "\${1:-}" = exec ] && [ "\${MOCK_ADAPTER_DOWN:-}" = 1 ]; then
     *healthz*) exit 7 ;;
   esac
 fi
+printf '%s\n' "\$@" >> "\$CAPTURE.series"
 printf '%s\n' "\$@" > "\$CAPTURE"
 MOCK
 chmod +x "$tmp/docker"
 export PATH="$tmp:$PATH" CAPTURE="$tmp/args"
+: > "$CAPTURE.series"
 (cd "$tmp" && "$root/bin/grepai" mcp-serve)
 grep -Fx -- '-i' "$CAPTURE" >/dev/null
 grep -Fx -- 'mcp-serve' "$CAPTURE" >/dev/null
@@ -124,8 +126,9 @@ fi
 # symlink's parent. Assert the exact path: a negative check is easy to write
 # one directory level off and then passes vacuously.
 ln -s "$root/bin/grepai-engine" "$tmp/grepai-engine"
+: > "$CAPTURE.series"
 GREPAI_WORKSPACE="$tmp" "$tmp/grepai-engine" start
-grep -Fx -- "$root/compose.yaml" "$CAPTURE" >/dev/null || {
+grep -Fx -- "$root/compose.yaml" "$CAPTURE.series" >/dev/null || {
   echo "engine wrapper did not resolve the real compose.yaml through a symlink: $(cat "$CAPTURE")" >&2
   exit 1
 }
@@ -204,3 +207,51 @@ grep -F 'not running' "$tmp/err-reload" >/dev/null || {
 }
 
 echo 'wrapper.sh: all checks passed'
+
+# --- start reclaims the previous image --------------------------------------
+# Each build weighs 4.9GB and a deploy loop leaves one behind every time.
+# Measured on the deploying host: 23 images, 112.9GB, one in use. The reclaim
+# must be scoped to THIS tool's images: a `docker image prune -a` also removes
+# other components' images, which on that host deleted a pinned sandbox image a
+# systemd unit referenced. So start must prune by repository reference, not
+# globally, and must never touch the image it just started.
+cat > "$tmp/docker" <<MOCK
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >> "\$CAPTURE.series"
+case "\${1:-}" in
+  images)
+    # One old tag and the running one, so the test can assert the running image
+    # was not selected for removal.
+    case "\$*" in
+      *"--format"*) printf 'grepai-engine:old-abc\ngrepai-engine:running-def\n' ;;
+    esac
+    exit 0 ;;
+  inspect)
+    case "\$*" in
+      *".Config.Image"*|*"{{.Config.Image}}"*) printf 'grepai-engine:running-def\n' ;;
+      *".Image"*|*"{{.Image}}"*) printf 'sha256:running\n' ;;
+    esac
+    exit 0 ;;
+esac
+printf '%s\n' "\$@" > "\$CAPTURE"
+MOCK
+chmod +x "$tmp/docker"
+: > "$CAPTURE.series"
+GREPAI_WORKSPACE="$tmp" "$root/bin/grepai-engine" start
+grep -Fx -- 'rmi' "$CAPTURE.series" >/dev/null || {
+  echo "start did not reclaim the previous image, so every deploy leaves 4.9GB behind: $(cat "$CAPTURE.series")" >&2
+  exit 1
+}
+grep -q 'grepai-engine:old-abc' "$CAPTURE.series" || {
+  echo "start did not remove the old tag: $(cat "$CAPTURE.series")" >&2
+  exit 1
+}
+# 'prune' must never appear: a global prune also removes other components images.
+if grep -Fx -- 'prune' "$CAPTURE.series" >/dev/null; then
+  echo 'start pruned images globally, which removes other components images' >&2
+  exit 1
+fi
+if grep -q 'grepai-engine:running-def' "$CAPTURE.series"; then
+  echo 'start removed the image it is running' >&2
+  exit 1
+fi
