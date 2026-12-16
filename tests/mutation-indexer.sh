@@ -239,7 +239,7 @@ open(p,"w").write(t.replace(old,"""	ix.mu.Lock()
 	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution""",1))
 ' TestStatusAnswersDuringAReconcile "status blocks on the reconcile lock"
 
-# --- pass attribution (sysagents-8j5) --------------------------------------
+# --- pass attribution ------------------------------------------------------
 #
 # The criterion was rewritten from "abort on a mixed run" to "record and report
 # a mixed pass", because the grepai client sends no run identifier and both
