@@ -122,6 +122,15 @@ func newMux(ix *indexer.Indexer) *http.ServeMux {
 			// array on every scrape is noise.
 			"stale_count": s.StaleCount,
 		}
+		// pass_known is always present, and the counts only once a pass has run.
+		// Zero is a real answer for a non-worktree, so an absent-vs-zero
+		// distinction is what keeps "adopt has not run" from reading as
+		// "adopt copied nothing".
+		out["pass_known"] = s.PassCopyKnown
+		if s.PassCopyKnown {
+			out["pass_copied"] = s.PassCopied
+			out["pass_embedded"] = s.PassEmbedded
+		}
 		if s.Current != "" {
 			out["current"] = s.Current
 		}

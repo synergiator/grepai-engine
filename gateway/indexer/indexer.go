@@ -68,6 +68,8 @@ type Indexer struct {
 	// copied 900 files is the feature working, and it is otherwise
 	// indistinguishable from a pass that embedded 900 files slowly.
 	copied, embedded int
+	// copyKnown distinguishes "no pass yet" from "a pass that copied nothing".
+	copyKnown bool
 }
 
 // setRunState records the outcome of a reconcile under stateMu, so a status
@@ -98,6 +100,7 @@ func (ix *Indexer) setRunStateCopy(copied, embedded int) {
 	ix.stateMu.Lock()
 	defer ix.stateMu.Unlock()
 	ix.copied, ix.embedded = copied, embedded
+	ix.copyKnown = true
 }
 
 // setRunStateStale records the drifted repositories the last reconcile found.
@@ -990,6 +993,13 @@ type Status struct {
 	// Both zero means the pass was not an adopted copy, which is the ordinary
 	// case for a non-worktree.
 	PassCopied, PassEmbedded int
+	// PassCopyKnown is false until a pass has actually run in this process.
+	//
+	// It exists because zero is a legitimate answer: a non-worktree pass copies
+	// nothing. Without this flag a fresh process (no pass yet) and a healthy
+	// pass that copied nothing are both "0", and the first one means adopt has
+	// not run at all - the exact thing an operator is checking for.
+	PassCopyKnown bool
 	// StaleCount and StaleRepos are what the last reconcile found drifted from
 	// its recorded fingerprint. They answer "how much of this index no longer
 	// describes what is on disk" - the question "322 projects, 1.06M points"
@@ -1009,24 +1019,25 @@ func (ix *Indexer) Status() Status {
 
 	ix.stateMu.Lock()
 	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution
-	copied, embedded := ix.copied, ix.embedded
+	copied, embedded, copyKnown := ix.copied, ix.embedded, ix.copyKnown
 	stale := ix.stale
 	ix.stateMu.Unlock()
 
 	s := Status{
-		Workspace:    ix.cfg.Workspace,
-		Roots:        ix.cfg.Roots,
-		Projects:     projs,
-		LastRun:      lastRun,
-		Indexing:     current != "",
-		Current:      current,
-		Interval:     ix.cfg.ReconcileInterval,
-		VectorSize:   ix.cfg.VectorSize,
-		Attribution:  attribution,
-		PassCopied:   copied,
-		PassEmbedded: embedded,
-		StaleCount:   len(stale),
-		StaleRepos:   stale,
+		Workspace:     ix.cfg.Workspace,
+		Roots:         ix.cfg.Roots,
+		Projects:      projs,
+		LastRun:       lastRun,
+		Indexing:      current != "",
+		Current:       current,
+		Interval:      ix.cfg.ReconcileInterval,
+		VectorSize:    ix.cfg.VectorSize,
+		Attribution:   attribution,
+		PassCopied:    copied,
+		PassEmbedded:  embedded,
+		PassCopyKnown: copyKnown,
+		StaleCount:    len(stale),
+		StaleRepos:    stale,
 	}
 	if lastErr != nil {
 		s.LastError = lastErr.Error()
