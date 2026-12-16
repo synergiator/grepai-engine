@@ -255,3 +255,76 @@ if grep -q 'grepai-engine:running-def' "$CAPTURE.series"; then
   echo 'start removed the image it is running' >&2
   exit 1
 fi
+
+# --- adopt reaches the copy endpoint and reports what it did ----------------
+# adopt is the only command that writes points without embedding, so a silent
+# failure here looks like a working copy: the worktree appears indexed and
+# answers nothing. The wrapper must hit the dedicated endpoint (not search, not
+# request) and must surface the two numbers an operator decides on: what was
+# copied, and what the next reconcile still has to embed.
+cat > "$tmp/docker" <<MOCK
+#!/usr/bin/env bash
+if [ "\${1:-}" = inspect ]; then printf '%s\n' "$tmp"; exit 0; fi
+# Record first: the assertions read the series, and an early return in the
+# exec branch would otherwise swallow the evidence the test depends on.
+printf '%s\n' "\$@" >> "\$CAPTURE.series"
+if [ "\${1:-}" = exec ]; then
+  case "\$*" in
+    *healthz*) exit 0 ;;
+    *"/adopt"*)
+      case "\$*" in
+        *"not-a-worktree"*)
+          printf '{"error":"adopt: /x/not-a-worktree is not a worktree (no .git pointer to <parent>/.git/worktrees/<name> and no <parent>-worktrees/<branch> path)"}'
+          exit 0 ;;
+      esac
+      printf '{"parent":"interface","worktree":"FEATURE-1","points_copied":412,"files_reviewed":1192,"need_embedding":37,"note":"changed files are indexed on the next reconcile"}'
+      exit 0 ;;
+    *"/search"*)  printf '[]'; exit 0 ;;
+  esac
+fi
+printf '%s\n' "\$@" >> "\$CAPTURE.series"
+printf '%s\n' "\$@" > "\$CAPTURE"
+MOCK
+chmod +x "$tmp/docker"
+: > "$CAPTURE.series"
+mkdir -p "$tmp/interface-worktrees/FEATURE-1"
+out="$(GREPAI_WORKSPACE="$tmp" "$root/bin/grepai-ws" adopt "$tmp/interface-worktrees/FEATURE-1")"
+case "$out" in
+  *"adopted: interface -> FEATURE-1"*) ;;
+  *) echo "adopt did not report the copy: $out" >&2; exit 1 ;;
+esac
+case "$out" in
+  *"points copied   : 412"*) ;;
+  *) echo "adopt did not report the copied point count: $out" >&2; exit 1 ;;
+esac
+case "$out" in
+  *"need embedding  : 37"*) ;;
+  *) echo "adopt hid the files that still need embedding: $out" >&2; exit 1 ;;
+esac
+# The endpoint must be the copy, not a search: pointing adopt at /search would
+# return results and silently copy nothing.
+if grep -q '/search' "$CAPTURE.series"; then
+  echo 'adopt called the search endpoint instead of the copy endpoint' >&2
+  exit 1
+fi
+grep -q '/adopt' "$CAPTURE.series" || {
+  echo "adopt did not call the copy endpoint: $(cat "$CAPTURE.series")" >&2
+  exit 1
+}
+
+# A path that is not a worktree must be refused with a reason, not attempted.
+if out2="$(GREPAI_WORKSPACE="$tmp" "$root/bin/grepai-ws" adopt "$tmp/not-a-worktree" 2>&1)"; then
+  echo "adopt accepted a non-worktree path: $out2" >&2
+  exit 1
+fi
+case "$out2" in
+  *"is not a worktree"*) ;;
+  *) echo "adopt did not explain the worktree requirement: $out2" >&2; exit 1 ;;
+esac
+# The hint is the operator-facing part: a refusal with no next step reads as a
+# broken command.
+case "$out2" in
+  *"onto a git worktree"*) ;;
+  *) echo "adopt did not say what adopt is for: $out2" >&2; exit 1 ;;
+esac
+echo 'wrapper.sh: adopt checks passed'

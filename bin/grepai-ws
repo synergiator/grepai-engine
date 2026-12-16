@@ -35,6 +35,10 @@ Commands:
                           landed. Use when you need a checkout searchable now
                           instead of after a backfill that is hundreds of
                           repositories deep.
+  adopt PATH              Copy the parent repository's index onto a worktree, so
+                          a fresh checkout is searchable without re-embedding
+                          the files it shares with its parent. Changed files are
+                          left for the next reconcile and reported.
   search [-n LIMIT] QUERY Search ACROSS all repositories, not just this one.
   pacer                   Current pacing: mode, band, effective rpm, delays.
   state [PATH]            What is the index state of PATH (default: .)? One
@@ -131,7 +135,7 @@ raw = sys.stdin.read()
 try:
     d = json.loads(raw)
 except Exception:
-    print("unexpected response: " + raw[:200])
+    print("unexpected response: " + raw[:200], file=sys.stderr)
     raise SystemExit(1)
 if d.get("admitted"):
     print("admitted: " + d["admitted"])
@@ -216,6 +220,44 @@ if "not under a configured root" in err:
     raise SystemExit(1)
 raise SystemExit(1)
 ' "$path"
+}
+
+cmd_adopt() {
+  local path="${1:-}"
+  [[ -n "$path" ]] || { usage; exit 2; }
+  path="$(readlink -f "$path" 2>/dev/null || printf '%s' "$path")"
+  local raw
+  raw="$(remote curl -s -X POST "$status_url/adopt?path=$path")" || die_unreachable
+  [[ -n "$raw" ]] || die_unreachable
+  printf '%s' "$raw" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+try:
+    d = json.loads(raw)
+except Exception:
+    print("unexpected response: " + raw[:200], file=sys.stderr)
+    raise SystemExit(1)
+if "error" in d:
+    e = str(d["error"])
+    print("not adopted: " + e, file=sys.stderr)
+    # Each refusal names a different mistake, so the guidance is keyed to the
+    # message the indexer actually sends rather than to one generic hint.
+    if "is not a worktree" in e:
+        print("  adopt copies an existing index onto a git worktree; for a plain", file=sys.stderr)
+        print("  checkout use request, priority or wait for the backfill", file=sys.stderr)
+    elif "is not a registered project" in e:
+        print("  the parent is not indexed yet, so there is nothing to copy;", file=sys.stderr)
+        print("  let a reconcile register it, then run adopt again", file=sys.stderr)
+    raise SystemExit(1)
+print("adopted: %s -> %s" % (d.get("parent"), d.get("worktree")))
+print("  points copied   : %s" % d.get("points_copied"))
+print("  files reviewed  : %s" % d.get("files_reviewed"))
+need = d.get("need_embedding") or 0
+if need:
+    print("  need embedding  : %s (changed or added; indexed on the next reconcile)" % need)
+else:
+    print("  need embedding  : none - the copy is complete")
+'
 }
 
 cmd_search() {
@@ -368,6 +410,7 @@ case "$command" in
   request)  cmd_request "$@" ;;
   queue)    cmd_queue "$@" ;;
   priority) cmd_priority "$@" ;;
+  adopt)    cmd_adopt "$@" ;;
   search)   cmd_search "$@" ;;
   pacer)    cmd_pacer ;;
   state)    cmd_state "$@" ;;
