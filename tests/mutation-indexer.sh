@@ -502,6 +502,33 @@ new = """\t\tif isStaleReason(reason) && isStaleReason(q.Items[idx].Reason) && q
 open(p,"w").write(t.replace(old, new, 1))
 ' TestReconcilePersistsACorrectedDriftReason "a label correction changed only the in-memory copy"
 
+# The pass and the fingerprint must use one exclusion list. Two lists drift, and
+# either direction is a defect: a directory the pass skips but the fingerprint
+# counts reports drift that was never indexed, and one the fingerprint skips but
+# the pass indexes hides real edits from drift detection.
+mutate pass.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old = """\t\t\tif err := writePassConfig(home, ix.cfg.ExcludeDirs); err != nil {
+\t\t\t\treturn err
+\t\t\t}
+"""
+assert old in t, "pass config write not found"
+open(p,"w").write(t.replace(old, "", 1))
+' TestPassIgnoreListMatchesTheFingerprint "the pass fell back to grepai's own ignore list and the two lists drifted apart"
+
+# A .beads directory can hold a live embedded database whose journal is
+# rewritten every few seconds, so a repository containing one never looks
+# unchanged. Measured live: one repository took a pass every other cycle,
+# about half of all index capacity, without a tracked file changing.
+mutate config.go '
+import sys
+p=sys.argv[1]; t=open(p).read()
+old = "\t\".beads\",\n"
+assert old in t, ".beads exclusion not found"
+open(p,"w").write(t.replace(old, "", 1))
+' TestBeadsIsExcluded "a live embedded database made its repository permanently stale"
+
 if [[ $failures -ne 0 ]]; then
   echo "mutation checks FAILED: $failures surviving or broken mutant(s)" >&2
   exit 1

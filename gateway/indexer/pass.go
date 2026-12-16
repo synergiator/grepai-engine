@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func (ix *Indexer) runPass(ctx context.Context, repo Repo) (err error) {
@@ -68,6 +69,9 @@ func (ix *Indexer) writePassRegistry(home string, repo Repo) error {
 		if project.Path == repo.Path {
 			// Keep the workspace and project names that identify stored vectors.
 			ws.Projects = []registryProj{project}
+			if err := writePassConfig(home, ix.cfg.ExcludeDirs); err != nil {
+				return err
+			}
 			return writeRegistry(filepath.Join(home, ".grepai", "workspace.yaml"), &registryDoc{
 				Version:    search.Version,
 				Workspaces: map[string]registryWS{ix.cfg.Workspace: ws},
@@ -75,4 +79,41 @@ func (ix *Indexer) writePassRegistry(home string, repo Repo) error {
 		}
 	}
 	return fmt.Errorf("repository is missing from workspace %q", ix.cfg.Workspace)
+}
+
+// writePassConfig gives grepai the ignore list the fingerprint walks with.
+//
+// The pass home is the only config grepai reads in this mode, so writing it
+// here is what keeps the two sets of exclusions identical. Without it grepai
+// applies its own stock list, which is a different list: measured against this
+// gateway's defaults it indexed `vendor` and `bin` (invisible to the
+// fingerprint) and skipped `target`, `venv` and `.terraform` (counted by the
+// fingerprint). Either direction is a defect -- the first hides drift, the
+// second reports drift that was never indexed.
+//
+// The gateway's own state directories are unconditional: grepai rewrites
+// .grepai/ on every pass, so leaving it indexable makes every repository look
+// changed immediately after it was indexed.
+func writePassConfig(home string, exclude []string) error {
+	ignore := make([]string, 0, len(exclude)+2)
+	ignore = append(ignore, ".git", ".grepai")
+	for _, dir := range exclude {
+		if dir == ".git" || dir == ".grepai" {
+			continue
+		}
+		ignore = append(ignore, dir)
+	}
+	var b strings.Builder
+	b.WriteString("version: 1\nignore:\n")
+	for _, dir := range ignore {
+		fmt.Fprintf(&b, "    - %s\n", dir)
+	}
+	path := filepath.Join(home, ".grepai", "config.yaml")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create pass config directory: %w", err)
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		return fmt.Errorf("write pass config: %w", err)
+	}
+	return nil
 }
