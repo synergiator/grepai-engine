@@ -127,9 +127,22 @@ type Config struct {
 
 // DefaultExcludeDirs are directories that never contain a repository worth
 // indexing and dominate the walk when present.
+//
+// This list is used twice, and it has to be the same list both times: the
+// fingerprint walks with it, and the pass hands it to grepai as its ignore
+// rules. When the two diverged, a directory the pass skipped but the
+// fingerprint counted made a repository look changed by files that were never
+// indexed, and a directory the fingerprint skipped but the pass indexed hid
+// real edits from drift detection.
 var DefaultExcludeDirs = []string{
 	"node_modules", ".venv", "venv", "__pycache__", ".tox",
-	".terraform", ".gradle", ".cargo", "target", "dist",
+	".terraform", ".gradle", ".cargo", "target", "dist", "vendor", "bin",
+	// .beads holds a tracker's local state. With an embedded database in it
+	// the journal is rewritten every few seconds, so a repository containing
+	// one can never look unchanged: measured live, this cost one repository a
+	// pass every other cycle, roughly half of all index capacity, while its
+	// tracked files did not change.
+	".beads",
 }
 
 // LoadConfig reads the contract from the environment. Every field has a
