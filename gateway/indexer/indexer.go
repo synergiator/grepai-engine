@@ -67,7 +67,8 @@ type Indexer struct {
 	// it had to embed. Kept for the same reason as attribution: a pass that
 	// copied 900 files is the feature working, and it is otherwise
 	// indistinguishable from a pass that embedded 900 files slowly.
-	copied, embedded int
+	copiedPoints, adoptPendingFiles int
+	adopted                         bool
 	// copyKnown distinguishes "no pass yet" from "a pass that copied nothing".
 	copyKnown bool
 }
@@ -96,10 +97,10 @@ func (ix *Indexer) setRunStateAttribution(a PassAttribution) {
 //
 // Separate lock acquisition from the other setters because it is written at a
 // different point in the pass (before grepai runs, when the copy is known).
-func (ix *Indexer) setRunStateCopy(copied, embedded int) {
+func (ix *Indexer) setRunStateAdoption(adopted bool, copiedPoints, pendingFiles int) {
 	ix.stateMu.Lock()
 	defer ix.stateMu.Unlock()
-	ix.copied, ix.embedded = copied, embedded
+	ix.adopted, ix.copiedPoints, ix.adoptPendingFiles = adopted, copiedPoints, pendingFiles
 	ix.copyKnown = true
 }
 
@@ -150,11 +151,23 @@ type ReconcileResult struct {
 	// diffing the adapter's cumulative counters around it. Unknown when no
 	// pass ran or the adapter could not be scraped.
 	Attribution PassAttribution
-	// PassCopied and PassEmbedded split the work of the pass just run into what
-	// adopt supplied from the parent index and what still had to be embedded.
-	// Both zero when the pass did not come from an adopted copy, which is the
-	// ordinary case.
-	PassCopied, PassEmbedded int
+	// PassAdopted reports whether this pass copied a parent index at all.
+	//
+	// It exists because the two counts below are both zero for an ordinary
+	// repository, and "adopt did not apply" and "adopt applied and had nothing
+	// to do" are different facts about the engine.
+	PassAdopted bool
+	// PassCopiedPoints is how many POINTS adopt moved from the parent index.
+	// Points, not files: a file with several chunks contributes several.
+	PassCopiedPoints int
+	// PassAdoptPendingFiles is how many worktree files still needed a real
+	// embedding after the copy - adopt's own view, in FILES.
+	//
+	// Deliberately not called "embedded": it is not a count of what the pass
+	// embedded. For a repository that is not a worktree it is always zero even
+	// though the pass embeds the whole tree, so a field named for embedding
+	// would report the opposite of the truth there.
+	PassAdoptPendingFiles int
 }
 
 // Reconcile updates the search registry and runs at most one pending pass.
@@ -168,7 +181,7 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 		// could not be measured, which is itself the finding.
 		if res.Indexed {
 			ix.setRunStateAttribution(res.Attribution)
-			ix.setRunStateCopy(res.PassCopied, res.PassEmbedded)
+			ix.setRunStateAdoption(res.PassAdopted, res.PassCopiedPoints, res.PassAdoptPendingFiles)
 		}
 		ix.setRunState(runErr, "")
 	}()
@@ -406,7 +419,7 @@ func (ix *Indexer) Reconcile(ctx context.Context) (res ReconcileResult, runErr e
 	// behaviour before this existed. A non-worktree is refused by the same call,
 	// which is why there is no separate is-a-worktree test here: the refusal IS
 	// the check, and duplicating it would be a second source of truth.
-	res.PassCopied, res.PassEmbedded = ix.adoptBeforePass(ctx, admitted[item.Path], indexed)
+	res.PassAdopted, res.PassCopiedPoints, res.PassAdoptPendingFiles = ix.adoptBeforePass(ctx, admitted[item.Path], indexed)
 
 	if err := ix.runPass(ctx, admitted[item.Path]); err != nil {
 		// A cancelled pass is a fault of the repository, not of the process.
@@ -518,9 +531,9 @@ func discoveryReason(path string, indexed map[string]time.Time) string {
 //
 // The names come from the registry, so a worktree whose parent is not a known
 // project is refused rather than guessed - the same rule the manual path uses.
-func (ix *Indexer) adoptBeforePass(ctx context.Context, repo Repo, indexed map[string]time.Time) (copied, embedded int) {
+func (ix *Indexer) adoptBeforePass(ctx context.Context, repo Repo, indexed map[string]time.Time) (adopted bool, copiedPoints, pendingFiles int) {
 	if ctx.Err() != nil {
-		return 0, 0
+		return false, 0, 0
 	}
 	// Only the FIRST pass over a worktree can copy anything, and a repeat costs
 	// a full scroll of the parent to learn that. Measured on the live index: one
@@ -533,7 +546,7 @@ func (ix *Indexer) adoptBeforePass(ctx context.Context, repo Repo, indexed map[s
 	// adopt, so this is exactly "no pass has run here yet" and not a proxy for
 	// "nothing changed".
 	if _, alreadyPassed := indexed[repo.Path]; alreadyPassed {
-		return 0, 0
+		return false, 0, 0
 	}
 	res, err := ix.AdoptWorktree(repo.Path, "")
 	if err != nil {
@@ -543,13 +556,17 @@ func (ix *Indexer) adoptBeforePass(ctx context.Context, repo Repo, indexed map[s
 		if !isNotAWorktree(err) {
 			log.Printf("indexer: adopt %s: %v", repo.Path, err)
 		}
-		return 0, 0
+		return false, 0, 0
 	}
 	if res.Copied > 0 || res.Embedded > 0 {
-		log.Printf("indexer: pass for %s starts from %d copied point(s), %d file(s) to embed",
+		log.Printf("indexer: pass for %s starts from %d copied point(s), %d file(s) still to embed",
 			repo.Path, res.Copied, res.Embedded)
 	}
-	return res.Copied, res.Embedded
+	// Adopted is true from here on even when nothing was copied: adopt ran,
+	// resolved the parent, and compared real files. A worktree that diverged
+	// completely copies zero points and that is a successful adopt, not an
+	// absent one.
+	return true, res.Copied, res.Embedded
 }
 
 // isNotAWorktree reports whether an adopt error is the ordinary "this is just a
@@ -988,11 +1005,13 @@ type Status struct {
 	// Known is false when it could not be measured, which is deliberately
 	// distinct from a single-provider pass.
 	Attribution PassAttribution
-	// PassCopied and PassEmbedded split the most recent pass's work into what
-	// adopt supplied from the parent index and what still had to be embedded.
-	// Both zero means the pass was not an adopted copy, which is the ordinary
-	// case for a non-worktree.
-	PassCopied, PassEmbedded int
+	// PassAdopted reports whether the most recent pass copied a parent index.
+	PassAdopted bool
+	// PassCopiedPoints is the POINTS adopt moved from the parent index.
+	PassCopiedPoints int
+	// PassAdoptPendingFiles is how many worktree FILES still needed embedding
+	// after the copy. See ReconcileResult for why this is not "embedded".
+	PassAdoptPendingFiles int
 	// PassCopyKnown is false until a pass has actually run in this process.
 	//
 	// It exists because zero is a legitimate answer: a non-worktree pass copies
@@ -1019,25 +1038,26 @@ func (ix *Indexer) Status() Status {
 
 	ix.stateMu.Lock()
 	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution
-	copied, embedded, copyKnown := ix.copied, ix.embedded, ix.copyKnown
+	adopted, copiedPoints, pendingFiles, copyKnown := ix.adopted, ix.copiedPoints, ix.adoptPendingFiles, ix.copyKnown
 	stale := ix.stale
 	ix.stateMu.Unlock()
 
 	s := Status{
-		Workspace:     ix.cfg.Workspace,
-		Roots:         ix.cfg.Roots,
-		Projects:      projs,
-		LastRun:       lastRun,
-		Indexing:      current != "",
-		Current:       current,
-		Interval:      ix.cfg.ReconcileInterval,
-		VectorSize:    ix.cfg.VectorSize,
-		Attribution:   attribution,
-		PassCopied:    copied,
-		PassEmbedded:  embedded,
-		PassCopyKnown: copyKnown,
-		StaleCount:    len(stale),
-		StaleRepos:    stale,
+		Workspace:             ix.cfg.Workspace,
+		Roots:                 ix.cfg.Roots,
+		Projects:              projs,
+		LastRun:               lastRun,
+		Indexing:              current != "",
+		Current:               current,
+		Interval:              ix.cfg.ReconcileInterval,
+		VectorSize:            ix.cfg.VectorSize,
+		Attribution:           attribution,
+		PassAdopted:           adopted,
+		PassCopiedPoints:      copiedPoints,
+		PassAdoptPendingFiles: pendingFiles,
+		PassCopyKnown:         copyKnown,
+		StaleCount:            len(stale),
+		StaleRepos:            stale,
 	}
 	if lastErr != nil {
 		s.LastError = lastErr.Error()

@@ -225,7 +225,7 @@ func TestAdoptDoesNotReScrollTheParentOnEveryPass(t *testing.T) {
 		if _, err := ix.Reconcile(context.Background()); err != nil {
 			t.Fatalf("reconcile %d: %v", i+2, err)
 		}
-		if st := ix.Status(); st.PassCopied > 0 {
+		if st := ix.Status(); st.PassAdopted {
 			adoptedOnFirst = true
 		}
 	}
@@ -291,18 +291,21 @@ func TestPassReportsHowMuchItCopied(t *testing.T) {
 		if _, err := ix.Reconcile(context.Background()); err != nil {
 			t.Fatalf("reconcile %d: %v", i+2, err)
 		}
-		if st := ix.Status(); st.PassCopied > 0 {
+		if st := ix.Status(); st.PassAdopted {
 			saw = true
-			if st.PassCopied != 1 {
-				t.Errorf("status reports PassCopied=%d, want 1: only the identical file can be copied", st.PassCopied)
+			if st.PassCopiedPoints != 1 {
+				t.Errorf("status reports PassCopiedPoints=%d, want 1: only the identical file can be copied", st.PassCopiedPoints)
 			}
-			if st.PassEmbedded == 0 {
-				t.Errorf("status reports PassCopied=%d but PassEmbedded=0; the diverged file still needs embedding, and reporting zero would claim a complete copy", st.PassCopied)
+			// Adopt's own pending count, in FILES. It must be non-zero here
+			// because one file diverged and still needs a real pass; reporting
+			// zero would claim a complete copy.
+			if st.PassAdoptPendingFiles == 0 {
+				t.Errorf("status reports PassCopiedPoints=%d but PassAdoptPendingFiles=0; the diverged file still needs embedding, and reporting zero would claim a complete copy", st.PassCopiedPoints)
 			}
 		}
 	}
 	if !saw {
-		t.Fatalf("no reconcile reported PassCopied>0 on the status surface; the saving is unobservable (last status: %+v)", ix.Status())
+		t.Fatalf("no reconcile reported PassAdopted on the status surface; the saving is unobservable (last status: %+v)", ix.Status())
 	}
 }
 
@@ -520,8 +523,8 @@ func TestReconcileLabelsANewWorktreeAtTheWorktreeRank(t *testing.T) {
 			res.PassIndexed, res.Indexed)
 	}
 	// And it was an adopting pass, which is the composition working end to end.
-	if res.PassCopied == 0 {
-		t.Errorf("the worktree's first pass copied nothing from its indexed parent (copied=%d embedded=%d)", res.PassCopied, res.PassEmbedded)
+	if res.PassCopiedPoints == 0 {
+		t.Errorf("the worktree's first pass copied nothing from its indexed parent (copied=%d pending=%d)", res.PassCopiedPoints, res.PassAdoptPendingFiles)
 	}
 }
 

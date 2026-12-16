@@ -128,8 +128,15 @@ func newMux(ix *indexer.Indexer) *http.ServeMux {
 		// "adopt copied nothing".
 		out["pass_known"] = s.PassCopyKnown
 		if s.PassCopyKnown {
-			out["pass_copied"] = s.PassCopied
-			out["pass_embedded"] = s.PassEmbedded
+			out["pass_adopted"] = s.PassAdopted
+			// Reported in POINTS, under a name that says so: a count of 900 here
+			// and a count of 100 files beside it invites a comparison that is not
+			// meaningful. Both are adopt's own numbers, so a non-worktree pass
+			// reports adopted=false and neither count pretends to describe it.
+			if s.PassAdopted {
+				out["pass_copied_points"] = s.PassCopiedPoints
+				out["pass_adopt_pending_files"] = s.PassAdoptPendingFiles
+			}
 		}
 		if s.Current != "" {
 			out["current"] = s.Current
