@@ -46,7 +46,7 @@ func TestStatusReportsWhatThePassCopied(t *testing.T) {
 		if _, err := ix.Reconcile(t.Context()); err != nil {
 			t.Fatalf("reconcile %d: %v", i+2, err)
 		}
-		if ix.Status().PassCopied > 0 {
+		if ix.Status().PassAdopted {
 			copiedSeen = true
 		}
 	}
@@ -63,22 +63,125 @@ func TestStatusReportsWhatThePassCopied(t *testing.T) {
 		t.Fatalf("decode /status: %v", err)
 	}
 
-	// PassCopied is the number the feature exists to make visible. An absent
-	// key is the failure mode that shipped: the pass ran, the copy happened,
-	// and an operator reading /status could not tell.
-	got, present := body["pass_copied"]
-	if !present {
-		t.Fatalf("/status does not report pass_copied, so the copy is unobservable (body: %s)", rec.Body.String())
-	}
-	if n, ok := got.(float64); !ok || n <= 0 {
-		t.Errorf("pass_copied is %v, want the copied count from the adopting pass (>0)", got)
-	}
-	if _, present := body["pass_embedded"]; !present {
-		t.Errorf("/status does not report pass_embedded, so copied-and-embedded cannot be told apart")
-	}
 	if b, _ := body["pass_known"].(bool); !b {
 		t.Errorf("pass_known is not true after an adopting pass, so the counts read as unmeasured")
 	}
+	if b, present := body["pass_adopted"].(bool); !present || !b {
+		t.Fatalf("pass_adopted is %v (present %v), want true: this pass copied a parent index", body["pass_adopted"], present)
+	}
+	// The points the feature exists to make visible. An absent key is the
+	// failure mode that shipped: the pass ran, the copy happened, and an
+	// operator reading /status could not tell.
+	got, present := body["pass_copied_points"]
+	if !present {
+		t.Fatalf("/status does not report pass_copied_points, so the copy is unobservable (body: %s)", rec.Body.String())
+	}
+	if n, ok := got.(float64); !ok || n <= 0 {
+		t.Errorf("pass_copied_points is %v, want the point count adopt moved (>0)", got)
+	}
+	if _, present := body["pass_adopt_pending_files"]; !present {
+		t.Errorf("/status does not report pass_adopt_pending_files, so a partial copy is indistinguishable from a complete one")
+	}
+}
+
+// TestAdoptionFieldsDoNotClaimAnOrdinaryPass guards the defect the first
+// version of the reporting shipped.
+//
+// PassEmbedded was adopt's "files still needing a pass", which is 0 for every
+// repository that is not a worktree. Reporting it as what the pass embedded
+// made a full embed report "embedded: 0" - the opposite of the truth, on the
+// surface an operator uses to judge whether the feature works. The fields now
+// describe only the adoption, and an ordinary pass must state that it adopted
+// nothing rather than publishing zeroes that look like a measurement.
+func TestAdoptionFieldsDoNotClaimAnOrdinaryPass(t *testing.T) {
+	repo, ix := ordinaryRepoServer(t)
+
+	var passed bool
+	for i := 0; i < 4 && !passed; i++ {
+		res, err := ix.Reconcile(t.Context())
+		if err != nil {
+			t.Fatalf("reconcile %d: %v", i+1, err)
+		}
+		if res.Indexed && filepath.Clean(res.PassIndexed) == filepath.Clean(repo) {
+			passed = true
+		}
+	}
+	if !passed {
+		t.Fatalf("the ordinary repository was never passed, so this test cannot observe its reporting")
+	}
+
+	rec := get(newMux(ix), "/status")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/status returned %d", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode /status: %v", err)
+	}
+
+	if b, _ := body["pass_known"].(bool); !b {
+		t.Errorf("pass_known is false after a pass ran, so a measured non-adoption reads as unmeasured")
+	}
+	if b, present := body["pass_adopted"].(bool); !present {
+		t.Fatalf("pass_adopted is missing; an operator cannot tell whether adopt applied (body: %s)", rec.Body.String())
+	} else if b {
+		t.Errorf("pass_adopted is true for a plain repository, so every project would look like an adopted worktree")
+	}
+	// The crucial one: no counts at all, because adopt produced none. Zeroes
+	// here would read as "adopt ran and found nothing", which is a different
+	// and false claim.
+	for _, k := range []string{"pass_copied_points", "pass_adopt_pending_files"} {
+		if v, present := body[k]; present {
+			t.Errorf("%s is present as %v on a non-adopting pass; absent and zero mean different things", k, v)
+		}
+	}
+}
+
+// ordinaryRepoServer builds an indexer over one repository that is not a
+// worktree, with a fake Qdrant and a no-op grepai.
+func ordinaryRepoServer(t *testing.T) (string, *indexer.Indexer) {
+	t.Helper()
+	root := t.TempDir()
+	repo := filepath.Join(root, "plain-repo")
+	mkRepo(t, repo)
+	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(&pointStore{})
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "grepai"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ix, err := indexer.New(indexer.Config{
+		Workspace:       "code",
+		Roots:           []indexer.Root{{Path: root, Mode: indexer.ModeAuto}},
+		RegistryPath:    filepath.Join(dir, "state", "workspace.yaml"),
+		PassHomeDir:     filepath.Join(dir, "state", "passes"),
+		AllowlistPath:   filepath.Join(dir, "state", "allow"),
+		StatePath:       filepath.Join(dir, "state", "completed"),
+		IndexedPath:     filepath.Join(dir, "state", "index-meta.json"),
+		QueuePath:       filepath.Join(dir, "state", "queue.json"),
+		StateRecordPath: filepath.Join(dir, "state", "index-state.json"),
+
+		MaxPassAttempts: 1,
+		QdrantEndpoint:  srv.URL,
+		QdrantPort:      6334,
+		VectorSize:      4,
+		ExcludeDirs:     indexer.DefaultExcludeDirs,
+	})
+	if err != nil {
+		t.Fatalf("build indexer: %v", err)
+	}
+	return repo, ix
 }
 
 // TestStatusOmitsCopyFieldsBeforeAnyPass keeps the reporting honest in the
@@ -104,8 +207,10 @@ func TestStatusOmitsCopyFieldsBeforeAnyPass(t *testing.T) {
 	if b, _ := known.(bool); b {
 		t.Errorf("pass_known is true before any pass ran, so a zero count would be a lie")
 	}
-	if v, present := body["pass_copied"]; present {
-		t.Errorf("pass_copied is present as %v while no pass has run; a count before a pass is fabricated", v)
+	for _, k := range []string{"pass_copied_points", "pass_adopt_pending_files", "pass_adopted"} {
+		if v, present := body[k]; present {
+			t.Errorf("%s is present as %v while no pass has run; a claim before a pass is fabricated", k, v)
+		}
 	}
 }
 
