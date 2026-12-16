@@ -40,6 +40,17 @@ mutate() {
   cp "$target" "$work/backup"
   python3 -c "$script" "$target" || { echo "  !! mutation script failed: $desc"; failures=$((failures+1)); cp "$work/backup" "$target"; return; }
 
+  # A mutant that does not compile proves nothing: `go test` fails, and without
+  # this check the harness reports that as "killed" though no assertion ever
+  # ran. Two cases in this file were surviving on exactly that - a guard whose
+  # removal orphaned a local, and a block whose brace was left behind - so the
+  # suite reported a healthy kill list while testing neither behaviour.
+  if ! (cd "$pkg" && go build ./ >/dev/null 2>&1); then
+    echo "  VACUOUS:  $desc"
+    echo "            (the mutant does not compile, so no test ran against it)"
+    failures=$((failures+1)); cp "$work/backup" "$target"; return
+  fi
+
   if (cd "$pkg" && go test -run "$test" ./ >/dev/null 2>&1); then
     echo "  SURVIVED: $desc"
     echo "            ($test passed with the mutation applied)"
@@ -112,14 +123,23 @@ p=sys.argv[1]; t=open(p).read()
 # still keeps an already-indexed repository out of the persisted queue, so
 # mutating only one leaves behaviour unchanged and the mutant is equivalent.
 # Strip both to model the regression this test is actually there to catch.
-old_one="""if _, ok := indexed[repo.Path]; !ok && queue.enqueue(repo.Path, "discover") {"""
+old_one="""		if _, ok := indexed[repo.Path]; ok {
+			continue
+		}
+		if queue.enqueue(repo.Path, discoveryReason(repo.Path, indexed)) {"""
 old_two="""				if _, ok := indexed[repo.Path]; !ok {
-					queue.enqueue(repo.Path, "discover")
+					// Same reason as the pass above: this is a re-derivation of
+					// the same edits against a fresh read, so a literal here
+					// would silently downgrade a worktree queued as "worktree".
+					queue.enqueue(repo.Path, discoveryReason(repo.Path, indexed))
 				}"""
 assert old_one in t, "completion guard (admission loop) not found"
 assert old_two in t, "completion guard (queueMu re-derive) not found"
-t=t.replace(old_one,"""if queue.enqueue(repo.Path, "discover") {""")
-t=t.replace(old_two,"""				queue.enqueue(repo.Path, "discover")""")
+t=t.replace(old_one,"""		if queue.enqueue(repo.Path, discoveryReason(repo.Path, indexed)) {""")
+# The closing brace is part of the guard: dropping the `if` but keeping its
+# brace leaves an unbalanced block, and the mutant then dies from a syntax
+# error rather than from a failing test. That is a vacuous kill.
+t=t.replace(old_two,"""				queue.enqueue(repo.Path, discoveryReason(repo.Path, indexed))""")
 open(p,"w").write(t)
 ' TestReconcileIndexesOnlyOnChange "completed repository requeued every reconcile"
 
@@ -304,11 +324,22 @@ open(p,"w").write(t.replace(old,"""	if after, scrapeErr := scrapeProviders(ctx, 
 # Recording an attribution nothing can read is the same as not recording it:
 # the operator asks /status and the splice is invisible.
 mutate indexer.go '
-import sys
+import re, sys
 p=sys.argv[1]; t=open(p).read()
-old="""		Attribution: attribution,"""
-assert old in t, "status attribution field not found"
-open(p,"w").write(t.replace(old,"""		Attribution: PassAttribution{},"""))
+# Drop the value at BOTH ends: the read that produces it and the field that
+# reports it. Replacing only the field leaves `attribution` unused, and Go
+# rejects an unused local - the mutant would fail to COMPILE, which the harness
+# scores as "killed" even though no test ever ran. That is a vacuous kill: it
+# would keep reporting success after the covering test was deleted.
+old_read="""	lastRun, lastErr, current, attribution := ix.lastRun, ix.lastErr, ix.current, ix.attribution"""
+assert old_read in t, "status attribution read not found"
+t=t.replace(old_read,"""	lastRun, lastErr, current := ix.lastRun, ix.lastErr, ix.current""")
+# gofmt pads struct literal keys into a column, so match the padding rather than
+# a single space. Anchoring on exact spacing is what let this case rot.
+m=re.search(r"\t\tAttribution:\s+attribution,", t)
+assert m, "status attribution field not found"
+t=t[:m.start()]+"\t\tAttribution: PassAttribution{},"+t[m.end():]
+open(p,"w").write(t)
 ' TestStatusReportsTheLastPassAttribution "status drops the recorded attribution"
 
 # A no-op reconcile says nothing about providers. Wiping the record there turns
@@ -316,11 +347,29 @@ open(p,"w").write(t.replace(old,"""		Attribution: PassAttribution{},"""))
 mutate indexer.go '
 import sys
 p=sys.argv[1]; t=open(p).read()
-old="""		if res.Indexed {
-			ix.setRunStateAttribution(res.Attribution)
-		}"""
-assert old in t, "did-a-pass-run guard not found"
-open(p,"w").write(t.replace(old,"""		ix.setRunStateAttribution(res.Attribution)"""))
+marker="ix.setRunStateAttribution(res.Attribution)"
+# Exactly one call site, or the mutation is ambiguous about which guard it models.
+assert t.count(marker)==1, "expected exactly one attribution record call"
+# Find the guard wrapping it rather than matching the block body: a statement
+# added inside the guard is a normal edit, and an exact-body match rots on it.
+# (It already did once, when setRunStateAdoption was added beside this call.)
+guard="\t\tif res.Indexed {\n"
+gi=t.rfind(guard, 0, t.index(marker))
+assert gi!=-1, "did-a-pass-run guard not found"
+bi=t.index("{", gi)
+depth=0
+i=bi
+while i<len(t):
+    if t[i]=="{": depth+=1
+    elif t[i]=="}":
+        depth-=1
+        if depth==0: break
+    i+=1
+assert depth==0, "unbalanced did-a-pass-run guard"
+# De-indent one level so the calls sit where the guard did: unconditional.
+body="\n".join(l[1:] if l.startswith("\t") else l for l in t[bi+1:i].split("\n"))
+t=t[:gi]+body.lstrip("\n")+t[i+1:]
+open(p,"w").write(t)
 ' TestNoOpReconcilePreservesTheLastAttribution "a no-op reconcile erases the last attribution"
 
 # The log is how a running indexer reports a splice to whoever reads it. Only
@@ -401,7 +450,11 @@ old="""		if !isStale {
 			continue
 		}"""
 assert old in t, "drift guard not found"
-open(p,"w").write(t.replace(old,"",1))
+# Keep isStale referenced: deleting the guard alone leaves it unused and the
+# mutant dies from a compile error rather than from a failing test, which the
+# harness would still count as killed. `_ = isStale` models exactly "enqueue
+# regardless of drift" and nothing else.
+open(p,"w").write(t.replace(old,"""		_ = isStale""",1))
 ' TestReconcileDoesNotReindexUnchangedRepository "every repository enqueued regardless of drift"
 
 mutate indexer.go '
