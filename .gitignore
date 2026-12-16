@@ -1,3 +1,7 @@
 .grepai/
 .env
 *.tmp
+
+# Python bytecode from the helper scripts (never commit compiled output).
+__pycache__/
+*.pyc
