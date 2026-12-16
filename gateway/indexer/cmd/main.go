@@ -203,6 +203,39 @@ func newMux(ix *indexer.Indexer) *http.ServeMux {
 		})
 	})
 
+	// POST /adopt?path=<worktree> copies an existing parent index onto a fresh
+	// worktree, so a checkout created for divergent work is searchable without
+	// paying for embeddings the parent already computed.
+	//
+	// This is a copy, not an index: it writes vectors and the two bookkeeping
+	// records that keep the drift sweep from immediately re-embedding the
+	// result. Files the worktree changed are deliberately left out and reported,
+	// because their parent vectors describe content that is not there.
+	mux.HandleFunc("/adopt", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+			return
+		}
+		path := strings.TrimSpace(r.URL.Query().Get("path"))
+		if path == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path is required"})
+			return
+		}
+		res, err := ix.AdoptWorktree(path, strings.TrimSpace(r.URL.Query().Get("name")))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"parent":         res.ParentName,
+			"worktree":       res.ChildName,
+			"points_copied":  res.Copied,
+			"files_reviewed": res.FilesReviewed,
+			"need_embedding": res.Embedded,
+			"note":           "changed files are indexed on the next reconcile",
+		})
+	})
+
 	// POST /priority?path= moves a repository to the head of the queue, so a
 	// human who needs a checkout searchable now does not wait behind a
 	// background sweep that is hundreds of projects deep.
