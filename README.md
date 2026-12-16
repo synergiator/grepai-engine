@@ -2,6 +2,8 @@
 
 Experimental single-container appliance for [grepai](https://github.com/yoanbernabeu/grepai): Ollama, a small shared embedding gateway, and a host CLI wrapper. It is not affiliated with the upstream project. This is an early CPU-first scaffold, not a production release.
 
+MIT licensed — see [LICENSE](LICENSE).
+
 ## What works and what does not
 
 - One persistent container runs Ollama and a Go HTTP reverse proxy under Supervisor. Ollama model files persist in a named volume; grepai project state and indexes stay in each repository's `.grepai/` directory.
@@ -72,10 +74,28 @@ Set environment variables before starting: `GATEWAY_RPM` (default 60), `GATEWAY_
 
 ## Publish and use an image
 
-In GitHub: **Actions → Build and publish image → Run workflow**. The manual workflow tests the gateway, builds an amd64 image, smoke-tests the grepai binary and the Ollama/gateway startup, and publishes `ghcr.io/synergiator/grepai-engine:sha-<12-char-commit>` with the built-in `GITHUB_TOKEN`. Only runs on the default branch also update `:latest`. No custom registry secret is required if repository/package settings permit writing. On first publication check package visibility under the package settings; GitHub may default new packages to private. To use a published image with this checkout, set `GREPAI_IMAGE=ghcr.io/synergiator/grepai-engine:latest` and run `docker compose -f compose.yaml up -d --no-build` with `GREPAI_WORKSPACE` set. First make the package public if anonymous pulls are desired.
+Pushing a tag matching `*.*.*` publishes a release image. The workflow runs
+`go test -race ./...` and `go vet ./...`, builds `linux/amd64` and `linux/arm64`
+**on native runners** (never under emulation, so the startup smoke test is
+meaningful on both), smoke-tests each image, and then merges the per-architecture
+manifests into one tag at `ghcr.io/synergiator/grepai-engine`. Nothing is pushed
+by the per-architecture jobs, so a failing platform cannot leave a half-published
+manifest behind.
+
+```bash
+docker pull ghcr.io/synergiator/grepai-engine:0.2.0
+```
+
+`sha-<12-char-commit>` and `:latest` are also published: the tag run updates both
+when it is on the default branch. The image is anonymously pullable. To use it
+with this checkout, set `GREPAI_IMAGE=ghcr.io/synergiator/grepai-engine:0.2.0`
+and run `docker compose -f compose.yaml up -d --no-build` with `GREPAI_WORKSPACE`
+set. The workflow can also be run manually from **Actions → Build and publish
+image → Run workflow**; no custom registry secret is required, the built-in
+`GITHUB_TOKEN` is used.
 
 ## Development
 
 The initial GitHub commit stores shell scripts without executable bits; run the `chmod` command above after cloning. To record the modes in Git on a future commit, use `git update-index --chmod=+x bin/grepai bin/grepai-engine bin/grepai-ctx tests/wrapper.sh tests/ctx.sh`.
 
-`tests/wrapper.sh` and `tests/ctx.sh` need no container, no embedding backend and no network: they drive the scripts against a mocked `grepai` and assert ordering, refusal and output contract. `cd gateway && go test -race ./...` runs the gateway tests. `docker compose config` validates the Compose configuration when `GREPAI_WORKSPACE` is set. The image build pins grepai 1.2.0 and verifies its release archive SHA-256; update checksums intentionally when upgrading. Ollama is pinned to 0.12.9. CI currently builds Linux amd64 only. Do not treat the scaffold as security-hardened or a tested GPU deployment.
+`tests/wrapper.sh` and `tests/ctx.sh` need no container, no embedding backend and no network: they drive the scripts against a mocked `grepai` and assert ordering, refusal and output contract. `cd gateway && go test -race ./...` runs the gateway tests. `docker compose config` validates the Compose configuration when `GREPAI_WORKSPACE` is set. The image build pins grepai 1.2.0 and verifies its release archive SHA-256; update checksums intentionally when upgrading. Ollama is pinned to 0.12.9. CI builds Linux amd64 and arm64. Do not treat the scaffold as security-hardened or a tested GPU deployment.
