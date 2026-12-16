@@ -99,26 +99,37 @@ func (q *qdrantClient) scrollProject(collection, projectName string) ([]map[stri
 	}
 }
 
+// wireRow translates one point into the shape Qdrant accepts.
+//
+// The wire format is {id, payload, vector}; this package carries payload keys at
+// the top level with the embedding under "vector", so the translation happens
+// here and nowhere else.
+//
+// It is a named function because the upload-size estimate must measure the bytes
+// that are actually sent. Estimating the flat point instead undercounts it - the
+// nesting and the payload wrapper are not free - and a batch sized from the
+// wrong shape still exceeds the server's limit, which is a bug this cost once.
+func wireRow(p map[string]any) map[string]any {
+	row := map[string]any{"payload": map[string]any{}}
+	payload := row["payload"].(map[string]any)
+	for k, v := range p {
+		switch k {
+		case "vector":
+			row["vector"] = v
+		case "id":
+			row["id"] = v
+		default:
+			payload[k] = v
+		}
+	}
+	return row
+}
+
 // upsertPoints writes points as-is. The caller supplies the payload and vector.
 func (q *qdrantClient) upsertPoints(collection string, points []map[string]any) error {
-	// The wire format is {id, payload, vector}; this file carries payload keys at
-	// the top level with the embedding under "vector", so the translation happens
-	// here and nowhere else.
 	wire := make([]map[string]any, 0, len(points))
 	for _, p := range points {
-		row := map[string]any{"payload": map[string]any{}}
-		payload := row["payload"].(map[string]any)
-		for k, v := range p {
-			switch k {
-			case "vector":
-				row["vector"] = v
-			case "id":
-				row["id"] = v
-			default:
-				payload[k] = v
-			}
-		}
-		wire = append(wire, row)
+		wire = append(wire, wireRow(p))
 	}
 	raw, err := json.Marshal(map[string]any{"points": wire})
 	if err != nil {
@@ -531,7 +542,7 @@ func adoptWorktreeIndex(cfg Config, parentName, childName, worktreePath string) 
 		if err := assignFreshIDs(batch); err != nil {
 			return res, fmt.Errorf("adopt: assign ids to %d copied points: %w", len(batch), err)
 		}
-		if err := q.upsertPoints(collection, batch); err != nil {
+		if err := q.upsertPointsBounded(collection, batch); err != nil {
 			return res, fmt.Errorf("adopt: write %d copied points: %w", len(batch), err)
 		}
 	}

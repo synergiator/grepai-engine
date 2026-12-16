@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -51,6 +52,14 @@ type fakeQdrant struct {
 	// timeline. The grepai fake writes to the same file, which is what makes
 	// "adopt ran before the pass" observable at all.
 	log string
+	// maxBodyBytes, when set, refuses an upsert whose serialised body exceeds
+	// it, the way Qdrant refuses one over its own limit. Real Qdrant answers
+	// 400 "JSON payload ... larger than allowed", which a client that sends one
+	// request for the whole copy hits on any substantial worktree.
+	maxBodyBytes int
+	// upserts counts accepted upsert requests, so a test can prove a large copy
+	// was split rather than sent as one oversized body.
+	upserts int
 }
 
 // note records a line in the shared timeline when logging is enabled.
@@ -160,6 +169,21 @@ func (f *fakeQdrant) handler() http.Handler {
 			fmt.Fprintf(w, `{"result":{"points":%s,"next_page_offset":%s}}`, mustJSON(wire), mustJSON(next))
 		case strings.HasSuffix(r.URL.Path, "/points"):
 			f.note("upsert")
+			if f.maxBodyBytes > 0 {
+				// Read the body to measure it, exactly as a server enforcing a
+				// size limit must. Refusing before parsing is what Qdrant does,
+				// so a client cannot succeed by sending something unparseable.
+				var buf bytes.Buffer
+				_, _ = io.Copy(&buf, io.LimitReader(r.Body, int64(f.maxBodyBytes)+1))
+				if buf.Len() > f.maxBodyBytes {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprintf(w, `{"status":{"error":"JSON payload (%d bytes) is larger than allowed (limit: %d bytes)"}}`,
+						buf.Len(), f.maxBodyBytes)
+					return
+				}
+				r.Body = io.NopCloser(&buf)
+			}
+			f.upserts++
 			var body struct {
 				Points []struct {
 					ID      any            `json:"id"`
