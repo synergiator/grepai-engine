@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -833,6 +834,283 @@ func TestAdoptRefusesAPathThatIsNotAWorktree(t *testing.T) {
 	}
 }
 
+// TestAdoptLeavesDivergentFilesForTheNextPass is the property the copy path
+// cannot satisfy on its own.
+//
+// adopt copies only the files whose bytes equal the parent's and reports the
+// rest as need_embedding, but it stamped the WHOLE-tree fingerprint and
+// recorded the worktree as indexed. Measured: after adopting a tree with one
+// diverged file, stale() returned false - so the drift sweep saw nothing to do
+// and the divergent file was embedded by NO pass, ever. The worktree looked
+// indexed and answered searches with the parent's vectors for text it did not
+// contain, which is exactly the failure the per-file identity check exists to
+// prevent, moved one step later.
+//
+// The stamp has to mean "the copy ran", not "the tree is current": the copy is
+// by construction partial. Recording no fingerprint leaves the worktree stale
+// with the unrecorded reason ("stale-baseline"), so the next reconcile picks it
+// up at a backfill rank rather than ahead of proven drift.
+func TestAdoptLeavesDivergentFilesForTheNextPass(t *testing.T) {
+	_, cfg, wt := adoptFixture(t, 2, 2)
+	// Diverge one file: same path, different bytes.
+	if err := os.WriteFile(filepath.Join(wt, "f1.go"), []byte("package main\n\nfunc Changed() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := adoptWorktreeIndex(cfg, "parent", "wt", wt)
+	if err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+	if res.Embedded != 1 {
+		t.Fatalf("expected 1 file needing embedding, got %d", res.Embedded)
+	}
+
+	// Re-read from disk, as the next reconcile does. Checking the in-memory
+	// store would pass even if forget() never saved, which is the difference
+	// between "the copy cleared the record" and "the process happens to remember".
+	state, err := loadIndexState(cfg.StateRecordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stillThere := state.Repos[fingerprintKey(wt)]; stillThere {
+		t.Error("the stale fingerprint survived adopt; the next reconcile would read the worktree as current")
+	}
+	isStale, why, err := state.stale(wt, cfg.ExcludeDirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isStale {
+		t.Error("adopt left no drift for the sweep to find, so the divergent file would never be embedded")
+	}
+	if why != whyUnrecorded {
+		t.Errorf("stale reason: got %q want %q (a copy is not a completed pass)", why, whyUnrecorded)
+	}
+	// The queue reason follows from the verdict: a worktree with a partial copy
+	// is unproven baseline work, not proven drift, so it must not outrank a
+	// repository whose tree provably moved.
+	if got := (StaleRepo{Path: wt, Why: why}).queueReason(); got != "stale-baseline" {
+		t.Errorf("queue reason: got %q want %q", got, "stale-baseline")
+	}
+	// Completion is still recorded: the copy does mean "this project has been
+	// looked at", and that is what stops it being queued as brand-new work.
+	indexed, err := readIndexed(cfg.IndexedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := indexed[wt]; !ok {
+		t.Error("adopt must still record pass completion")
+	}
+}
+
+// TestReconcileCompletesAWorktreeAdoptLeftPartiallyCopied is the hand-off test,
+// and it exists because the two halves live in different packages of logic.
+//
+// adopt can only make the worktree's state honest (it clears the fingerprint).
+// It must NOT also write the queue: reconcile owns that file and writes it
+// under queueMu, and adopt runs inside reconcile, so a second unlocked
+// read-modify-write would be a real lost-update window rather than a
+// theoretical one. The risk of splitting it this way is that the hand-off is
+// silently missing - adopt clears the record, nobody ever queues the worktree,
+// and the divergent file is still never embedded. That is what this pins: a
+// reconcile AFTER an incomplete adopt must queue the worktree for the pass that
+// finishes it.
+func TestReconcileCompletesAWorktreeAdoptLeftPartiallyCopied(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	mkRepoTree(t, parent, 2)
+	wt := filepath.Join(root, "parent-worktrees", "FEATURE-1")
+	mkRepoTree(t, wt, 2)
+
+	// Real worktree pointer, so name resolution follows the same path it does
+	// in production rather than a test-only shortcut. mkRepoTree made .git a
+	// DIRECTORY (the plain-checkout shape), so it is replaced by the pointer
+	// file a worktree actually has.
+	if err := os.MkdirAll(filepath.Join(parent, ".git", "worktrees", "FEATURE-1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(wt, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	pointer := "gitdir: " + filepath.Join(parent, ".git", "worktrees", "FEATURE-1") + "\n"
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte(pointer), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fq := &fakeQdrant{}
+	for i := 0; i < 2; i++ {
+		h, err := fileContentHash(filepath.Join(parent, fmt.Sprintf("f%d.go", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fq.seed(map[string]any{
+			"id": fmt.Sprintf("p%d", i), "file_path": fmt.Sprintf("code/parent/f%d.go", i), "file_hash": h,
+		})
+	}
+	srv := httptest.NewServer(fq.handler())
+	t.Cleanup(srv.Close)
+
+	ix, _ := newTestIndexer(t, root, ModeAuto)
+	ix.cfg.QdrantEndpoint = srv.URL
+	ix.qd = newQdrantClient(srv.URL, 6334)
+
+	// Discover first, because the registry adopt resolves names from is
+	// populated by reconcile - the same order production follows when a
+	// worktree appears under a watched root.
+	if _, err := ix.Reconcile(context.Background()); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+
+	// Diverge one file: the copy cannot cover it.
+	if err := os.WriteFile(filepath.Join(wt, "f1.go"), []byte("package main\n\nfunc Changed() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ix.AdoptWorktree(wt, "")
+	if err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+	if res.Embedded == 0 {
+		t.Fatalf("setup wrong: expected a divergent file, got a complete copy")
+	}
+
+	// The hand-off: adopt cleared the fingerprint, so the worktree must read as
+	// unproven rather than current, and the pass that finishes it must actually
+	// run. Asserting "an item sits in the queue" would be weaker and wrong: a
+	// reconcile that is free to run the pass consumes the entry immediately, so
+	// the queue is empty again and the work has been done rather than skipped.
+	st, err := loadIndexState(ix.cfg.StateRecordPath)
+	if err != nil {
+		t.Fatalf("load index state: %v", err)
+	}
+	if _, stillCurrent := st.Repos[fingerprintKey(wt)]; stillCurrent {
+		t.Fatalf("adopt left the worktree recorded as current, so the pass that embeds the divergent file is never owed")
+	}
+	isStale, why, err := st.stale(wt, ix.cfg.ExcludeDirs)
+	if err != nil {
+		t.Fatalf("stale verdict: %v", err)
+	}
+	if !isStale || why != whyUnrecorded {
+		t.Fatalf("after a partial adopt: stale=%v why=%q, want stale with %q", isStale, why, whyUnrecorded)
+	}
+
+	res2, err := ix.Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("reconcile after adopt: %v", err)
+	}
+	if !res2.Indexed || filepath.Clean(res2.PassIndexed) != filepath.Clean(wt) {
+		t.Fatalf("the pass after a partial adopt ran for %q (indexed=%v), want the worktree: the file adopt could not copy is otherwise never embedded",
+			res2.PassIndexed, res2.Indexed)
+	}
+
+	// And the pass that ran must have been recorded, so the worktree is not
+	// re-embedded forever.
+	after, err := loadIndexState(ix.cfg.StateRecordPath)
+	if err != nil {
+		t.Fatalf("load index state after pass: %v", err)
+	}
+	if _, recorded := after.Repos[fingerprintKey(wt)]; !recorded {
+		t.Error("the completing pass recorded no fingerprint, so the worktree stays stale and re-embeds on every sweep")
+	}
+}
+
+// TestAdoptThatCopiesEverythingIsCurrent is the other half of the staleness
+// contract, and the reason the stamp is conditional rather than simply dropped.
+//
+// Forgetting the fingerprint on every copy would be easier and wrong: a worktree
+// whose files are all identical to the parent is fully indexed by the copy, and
+// recording it as never-current would re-embed that whole tree for nothing -
+// the exact cost adopt exists to avoid. So the stamp must mean "no pass is
+// owed", which is true here and false the moment one file diverges.
+func TestAdoptThatCopiesEverythingIsCurrent(t *testing.T) {
+	_, cfg, wt := adoptFixture(t, 3, 2)
+	// Identical trees: nothing diverges, so the copy is complete.
+	res, err := adoptWorktreeIndex(cfg, "parent", "wt", wt)
+	if err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+	if res.Embedded != 0 {
+		t.Fatalf("expected a complete copy, got %d file(s) needing embedding", res.Embedded)
+	}
+
+	state, err := loadIndexState(cfg.StateRecordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isStale, why, err := state.stale(wt, cfg.ExcludeDirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isStale {
+		t.Errorf("a complete copy was left stale (%s), so the next pass re-embeds a tree the copy already indexed", why)
+	}
+
+	// And it must not be queued behind its own complete copy.
+	queue, err := readQueue(cfg.QueuePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range queue.Items {
+		if filepath.Clean(item.Path) == filepath.Clean(wt) {
+			t.Errorf("a complete copy was queued for work it does not need: %+v", item)
+		}
+	}
+}
+
+// TestAdoptClearsAFingerprintAPreviousRunWrote covers the sequence, not the
+// single call: adopt completely, then diverge a file, then adopt again.
+//
+// This is the case that makes the clear load-bearing. The first adopt recorded a
+// whole-tree fingerprint because the copy was complete. The second cannot, and
+// must actively remove the earlier record - otherwise the honest verdict is
+// overridden by a stale line of JSON that nothing rewrites. It is also the
+// ordinary history of a worktree: it is created, adopted, and worked in.
+func TestAdoptClearsAFingerprintAPreviousRunWrote(t *testing.T) {
+	fq, cfg, wt := adoptFixture(t, 2, 2)
+
+	first, err := adoptWorktreeIndex(cfg, "parent", "wt", wt)
+	if err != nil {
+		t.Fatalf("first adopt: %v", err)
+	}
+	if first.Embedded != 0 {
+		t.Fatalf("expected a complete first copy, %d file(s) needed embedding", first.Embedded)
+	}
+	// The complete copy is recorded current, so a record exists on disk.
+	if state, _ := loadIndexState(cfg.StateRecordPath); state.Repos[fingerprintKey(wt)].Digest == "" {
+		t.Fatal("setup wrong: the complete copy recorded no fingerprint")
+	}
+
+	// Now the worktree is worked in.
+	if err := os.WriteFile(filepath.Join(wt, "f1.go"), []byte("package main\n\nfunc Changed() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second, err := adoptWorktreeIndex(cfg, "parent", "wt", wt)
+	if err != nil {
+		t.Fatalf("second adopt: %v", err)
+	}
+	if second.Embedded != 1 {
+		t.Fatalf("second adopt: %d file(s) needing embedding, want 1", second.Embedded)
+	}
+
+	state, err := loadIndexState(cfg.StateRecordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stillThere := state.Repos[fingerprintKey(wt)]; stillThere {
+		t.Error("the earlier fingerprint survived, so the diverged file reads as current and is never embedded")
+	}
+	isStale, why, err := state.stale(wt, cfg.ExcludeDirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isStale || why != whyUnrecorded {
+		t.Errorf("after a partial re-adopt: stale=%v why=%q, want stale with %q", isStale, why, whyUnrecorded)
+	}
+	// The copied files are still there - clearing the record must not undo the copy.
+	// 2 files at 2 chunks each, all transferred by the first adopt.
+	if got := len(fq.projectPoints("code/wt/")); got != 4 {
+		t.Errorf("points under the worktree: %d, want 4", got)
+	}
+}
+
 // adoptFixture builds a parent with files x chunksPerFile points, an identical
 // worktree, and a config pointing at a fake collection.
 func adoptFixture(t *testing.T, files, chunksPerFile int) (*fakeQdrant, Config, string) {
@@ -863,6 +1141,7 @@ func adoptFixture(t *testing.T, files, chunksPerFile int) (*fakeQdrant, Config, 
 	cfg := Config{
 		Workspace: "code", QdrantEndpoint: srv.URL, QdrantPort: 6334,
 		IndexedPath: filepath.Join(dir, "m.json"), StateRecordPath: filepath.Join(dir, "s.json"),
+		QueuePath:   filepath.Join(dir, "q.json"),
 		ExcludeDirs: DefaultExcludeDirs,
 	}
 	return fq, cfg, wt
