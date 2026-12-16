@@ -36,12 +36,34 @@ func mkRepoTree(t *testing.T, dir string, count int) {
 // prefix filter, merge-by-id upserts) is what makes those two failures
 // observable.
 type fakeQdrant struct {
-	mu    sync.Mutex
-	state []map[string]any // the collection
+	// scrolls counts scroll requests, so a test can observe that the copy path
+	// STARTED - which is the only way to see a cancellation guard, since the
+	// copy itself is idempotent and writes nothing when repeated.
+	scrolls int
+	mu      sync.Mutex
+	state   []map[string]any // the collection
 	// pageLimit bounds one scroll response, so paging is exercised: a parent
 	// with more chunks than one page must be fully copied, not just its first
 	// page, while still reporting success.
 	pageLimit int
+	// log, when set, is a file the fake appends one line per request to, so a
+	// test can compare the copy's position against the pass's in a single
+	// timeline. The grepai fake writes to the same file, which is what makes
+	// "adopt ran before the pass" observable at all.
+	log string
+}
+
+// note records a line in the shared timeline when logging is enabled.
+func (f *fakeQdrant) note(kind string) {
+	if f.log == "" {
+		return
+	}
+	fh, err := os.OpenFile(f.log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer fh.Close()
+	fmt.Fprintln(fh, kind)
 }
 
 // seed installs points directly, as a prior real pass over a parent would.
@@ -66,6 +88,8 @@ func (f *fakeQdrant) handler() http.Handler {
 		defer f.mu.Unlock()
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/points/scroll"):
+			f.note("scroll")
+			f.scrolls++
 			var body struct {
 				Limit  int `json:"limit"`
 				Offset any `json:"offset"`
@@ -135,6 +159,7 @@ func (f *fakeQdrant) handler() http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"result":{"points":%s,"next_page_offset":%s}}`, mustJSON(wire), mustJSON(next))
 		case strings.HasSuffix(r.URL.Path, "/points"):
+			f.note("upsert")
 			var body struct {
 				Points []struct {
 					ID      any            `json:"id"`

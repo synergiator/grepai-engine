@@ -108,8 +108,8 @@ func (q *Queue) head() (QueueItem, bool) {
 }
 
 // enqueue adds a repository to the tail, returning whether it was newly added.
-// reason is one of "discover", "request", "event", "priority", "stale" or
-// "stale-baseline".
+// reason is one of "discover", "request", "event", "priority", "worktree",
+// "stale" or "stale-baseline".
 //
 // Triggers arrive in bursts and from several sources at once, so a repository
 // already waiting is left exactly where it is: it keeps its position, its
@@ -139,6 +139,13 @@ func (q *Queue) enqueue(path, reason string) bool {
 func rankOf(reason string) int {
 	switch reason {
 	case "priority":
+		return 3
+	case "worktree":
+		// A worktree is a human who just created a checkout and is about to
+		// search it, which is the same urgency as an explicit request, so it
+		// shares the top rank. Listed after "priority" only because the two
+		// are equal: insertByRank keeps arrival order within a rank, so an
+		// explicit request that was queued first stays first.
 		return 3
 	case "stale":
 		return 2
