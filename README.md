@@ -61,8 +61,28 @@ Two things the output tells you, both because vector search never returns an emp
 
 The threshold is measured, not principled, and it is worth understanding its limit. Across queries with no bearing on a repository the best score topped out at `0.4974`, while queries about concepts the repository genuinely implements started at `0.5617`; `0.52` sits in that gap. It does **not** separate a good answer from a merely related one: a query about a domain the repository happens to touch scored `0.5632` on a file that did not answer it. Treat the threshold as "this repository probably does not concern this at all", not as "this result is correct". Scores rank similarity to the question, not correctness — read the code.
 
-Exit codes are the difference between "searched, nothing relevant" and "could not search": `3` means the refresh failed so no search was attempted (never serve the stale index), `4` means the project has no index at all, and `5` means the search itself failed — the provider rejected the request (typically an `auth` error such as `401`). That last one matters because `grepai search --json` exits **0** while printing `{"error": ...}` to stdout, where the plain form exits non-zero on stderr: a caller branching only on the exit status would report a total embedder outage as an empty corpus. The wrapper reads the payload and fails instead. An indexed project that genuinely matches nothing is exit `0` with `no results`.
+#### Exit codes
 
+Exit codes are the difference between "searched, nothing relevant" and "could not search". A script should branch on the status, not just on whether output is empty.
+
+| Code | Meaning |
+|---|---|
+| `0` | Search ran. An indexed project that genuinely matches nothing is exit `0` with `no results`. |
+| `1` | Search failed for a reason other than a provider rejection (typically a workspace search error), or the search output could not be parsed. |
+| `2` | Usage error (unknown option or missing query). |
+| `3` | Index refresh failed, or the index state could not be determined; search deliberately not run (never serve the stale index). |
+| `4` | This project has no grepai index. |
+| `5` | The search itself failed — the provider rejected the request (typically `401` or another `auth` error). |
+| `6` | This checkout is being indexed by another writer right now and is not in the shared workspace index to fall back to. |
+| `7` | This checkout has no index, and building one is a decision, not a silent refresh; no index was started. |
+| `8` | The index refresh exceeded its time budget (`GREPAI_CTX_REFRESH_TIMEOUT`, default 30 s); search was not run. |
+| `9` | This checkout was admitted from a request root but is still queued for indexing; search was not run. |
+
+Why `5` exists separately: `grepai search --json` exits **0** while printing `{"error": ...}` to stdout, where the plain form exits non-zero on stderr. A caller branching only on the exit status would report a total embedder outage as an empty corpus. The wrapper reads the payload and fails instead.
+
+`grepai-ws` uses `0` ok, `1` not found/not indexed, `2` usage, `3` indexer unreachable. `grepai-state` prints a one-line state and exits `0` project or workspace, `3` unindexed, `4` busy, `10` missing, `11` unknown, `12` admitted.
+
+#### The wrapper
 
 The wrapper lives in this checkout; keep `bin` on your PATH or symlink both scripts with care (the management script expects its original location). Each invocation needs the engine running and the current directory under `GREPAI_WORKSPACE`. `./bin/grepai-engine status`, `logs`, `metrics`, `stop` manage the appliance. `stop` retains the named model volume. The management commands can be called from anywhere via PATH; keep `GREPAI_WORKSPACE` set for start/stop.
 
